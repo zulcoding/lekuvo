@@ -1,3 +1,4 @@
+
 //! lekuvo-mascot — the Lekuvo chameleon: mood state machine and baked
 //! sprite player.
 //!
@@ -15,6 +16,8 @@
 //! minification so the 3x source stays crisp at slot size. Each strip
 //! carries its authored cycle duration so native playback preserves
 //! the original pacing.
+
+pub mod motion;
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -345,6 +345,62 @@ fn blend_over(dst: &mut [u8], src: [f32; 4]) {
     dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
+
+/// Fast-path 1:1 image blit for album art (Gemini fix 3).
+///
+/// Contract: the worker decodes+resizes art to the exact display
+/// size (e.g. 64x64, rounded mask pre-applied) once; per frame this
+/// is a straight copy/blend with no scaling. Opaque rows are
+/// memcpy'd, transparent pixels skipped, semi-transparent pixels go
+/// through gamma-correct [`blend_over`]. `src`/`dst` are
+/// straight-alpha sRGB RGBA; clipping to the destination bounds.
+pub fn blit_rgba_1to1(
+    dst: &mut [u8],
+    dst_w: u32,
+    x: i32,
+    y: i32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+) {
+    if dst_w == 0 || src_w == 0 || src_h == 0 {
+        return;
+    }
+    let dst_h = (dst.len() / (dst_w as usize * 4)) as i32;
+    for row in 0..src_h as i32 {
+        let dy = y + row;
+        if dy < 0 || dy >= dst_h {
+            continue;
+        }
+        for col in 0..src_w as i32 {
+            let dx = x + col;
+            if dx < 0 || dx >= dst_w as i32 {
+                continue;
+            }
+            let si = (row as usize * src_w as usize + col as usize) * 4;
+            let Some(px) = src.get(si..si + 4) else { continue };
+            if px[3] == 0 {
+                continue;
+            }
+            let di = (dy as usize * dst_w as usize + dx as usize) * 4;
+            if px[3] == 255 {
+                dst[di..di + 4].copy_from_slice(px);
+            } else {
+                let a = px[3] as f32;
+                blend_over(
+                    &mut dst[di..di + 4],
+                    [
+                        px[0] as f32 * a / 255.0,
+                        px[1] as f32 * a / 255.0,
+                        px[2] as f32 * a / 255.0,
+                        a,
+                    ],
+                );
+            }
+        }
+    }
+}
+
 /// Software rasterizer for epaint meshes: scanline fill with
 /// incremental barycentric weights, vertex-color interpolation and
 /// font-atlas alpha sampling. Gamma-correct premultiplied "over"
@@ -517,6 +573,33 @@ mod tests {
         // Explicit dirty (mascot frame / media) wakes it.
         shell.mark_dirty();
         assert!(shell.render_if_needed(1.0 / 60.0, &mut rgba));
+    }
+
+    #[test]
+    fn blit_1to1_copies_blends_and_clips() {
+        // 2x2 art onto opaque black 4x4 at (1,1): opaque copy,
+        // transparent skip, 50% white gamma-blends to 188.
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        for px in dst.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let art: Vec<u8> = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 0],
+            [255, 255, 255, 128],
+            [0, 0, 255, 255],
+        ]
+        .concat();
+        blit_rgba_1to1(&mut dst, 4, 1, 1, &art, 2, 2);
+        let at = |dst: &[u8], x: usize, y: usize| dst[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4].to_vec();
+        assert_eq!(at(&dst, 1, 1), vec![255, 0, 0, 255]);
+        assert_eq!(at(&dst, 2, 1), vec![0, 0, 0, 255], "transparent skipped");
+        assert_eq!(at(&dst, 1, 2), vec![188, 188, 188, 255]);
+        assert_eq!(at(&dst, 2, 2), vec![0, 0, 255, 255]);
+        assert_eq!(at(&dst, 0, 0), vec![0, 0, 0, 255], "outside untouched");
+        // Negative origin clips instead of panicking/wrapping.
+        blit_rgba_1to1(&mut dst, 4, -1, -1, &art, 2, 2);
+        assert_eq!(at(&dst, 0, 0), vec![0, 0, 255, 255]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! frames, cpu-time (CLOCK_THREAD_CPUTIME_ID) like Stream B.
 //! Gate: overall cpu p95 <= 8ms (target <= 6.5). Exit 0 PASS, 2 FAIL.
 use std::path::PathBuf;
-use lekuvo_egui::{Shell, STAGE_H, STAGE_W};
+use lekuvo_egui::{blit_rgba_1to1, Shell, STAGE_H, STAGE_W};
 use lekuvo_mascot::{Mood, SpriteStore, composite};
 
 fn cpu_ms() -> f64 {
@@ -62,10 +62,19 @@ fn main() {
         ));
         all.extend(cpu);
     }
+    // Micro-measure: 64x64 album-art 1:1 blit, 2000 iterations.
+    let art: Vec<u8> = (0..64 * 64)
+        .flat_map(|i| [(i % 256) as u8, 128, 200, if i % 7 == 0 { 128 } else { 255 }])
+        .collect();
+    let c0 = cpu_ms();
+    for _ in 0..2000 {
+        blit_rgba_1to1(&mut rgba, STAGE_W, 100, 100, &art, 64, 64);
+    }
+    let blit_us = (cpu_ms() - c0) * 1000.0 / 2000.0;
     let (p50, p95, max) = stats(all);
     let pass = p95 <= 8.0;
     println!(
-        "{{\"bench\":\"egui-shell\",\"mascot\":{},\"phases\":[{}],\"overall\":{{\"cpu_p50_ms\":{p50:.3},\"cpu_p95_ms\":{p95:.3},\"cpu_max_ms\":{max:.3}}},\"gate_p95_ms\":8.0,\"target_p95_ms\":6.5,\"verdict\":\"{}\"}}",
+        "{{\"bench\":\"egui-shell\",\"mascot\":{},\"phases\":[{}],\"overall\":{{\"cpu_p50_ms\":{p50:.3},\"cpu_p95_ms\":{p95:.3},\"cpu_max_ms\":{max:.3}}},\"blit_64x64_us\":{blit_us:.1},\"gate_p95_ms\":8.0,\"target_p95_ms\":6.5,\"verdict\":\"{}\"}}",
         sprites.is_some(),
         phases.join(","),
         if pass { "PASS" } else { "FAIL" }

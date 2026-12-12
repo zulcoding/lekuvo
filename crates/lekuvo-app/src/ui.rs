@@ -229,22 +229,28 @@ pub(crate) fn toggle_state(view: &mut VelquView, path: &str, dirty: &mut bool) {
     *dirty = true;
 }
 
-/// All-on / all-off: one toggle command per known device row.
+/// All-on / all-off: ONE batch command for all known device rows
+/// (Dot PR#2: per-device sends silently applied partially when the
+/// bounded queue filled). Failure is surfaced in the Home panel.
 pub(crate) fn send_ghome_all(view: &mut VelquView, collectors: &collectors::Collectors, action: &str) {
     if !collectors.available {
         return;
     }
+    let mut ids = Vec::new();
     if let Some(state) = view.reactive_state() {
         for slot in 0..8usize {
             if let ReactiveValue::String(device_id) = state.get_path(&format!("home.d{slot}.id"))
                 && !device_id.is_empty()
             {
-                let _ = collectors.cmd_tx.try_send(CollectorCmd::Ghome {
-                    action: Some(action.to_owned()),
-                    id: Some(device_id),
-                });
+                ids.push(device_id);
             }
         }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    if let Err(error) = collectors::enqueue_ghome_all(&collectors.cmd_tx, action, ids) {
+        write_ghome_error(view, &error);
     }
 }
 

@@ -16,7 +16,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,9 @@ pub enum CollectorCmd {
     /// Google Home status or device action (`ghome-collector.py`).
     /// `action`: None = status, "toggle"/"on"/"off" (with device id).
     Ghome { action: Option<String>, id: Option<String> },
+    /// All-on/all-off as ONE queue slot (Dot PR#2: per-device sends
+    /// could silently apply partially when the bounded queue filled).
+    GhomeAll { action: String, ids: Vec<String> },
     /// Stop the worker thread (bounded join via `Collectors::shutdown`).
     Shutdown,
 }
@@ -52,6 +55,9 @@ pub struct Collectors {
     /// False when neither script exists next to the app dir.
     pub available: bool,
     dropped: Arc<AtomicU64>,
+    /// Out-of-band stop (Dot PR#2): shutdown must not sit behind, or
+    /// be dropped by, a full command queue. Checked before each job.
+    stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -64,6 +70,9 @@ impl Collectors {
     /// Requests shutdown and joins the worker with a bound (a run in
     /// flight is killed by its 5s timeout, so 6s is enough).
     pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake a worker blocked in recv; if the queue is full the
+        // stop flag alone ends it after the current job.
         let _ = self.cmd_tx.try_send(CollectorCmd::Shutdown);
         if let Some(handle) = self.handle.take() {
             let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -78,7 +87,34 @@ impl Collectors {
 
 impl Drop for Collectors {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.try_send(CollectorCmd::Shutdown);
+    }
+}
+
+/// Enqueues all-on/all-off as a single batch command; Err when the
+/// bounded queue cannot take even that one slot (caller surfaces it).
+pub fn enqueue_ghome_all(
+    tx: &SyncSender<CollectorCmd>,
+    action: &str,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    tx.try_send(CollectorCmd::GhomeAll { action: action.to_owned(), ids })
+        .map_err(|_| "collector busy: all-on/off not queued, try again".to_owned())
+}
+
+/// Worker loop: the stop flag is checked before every queued job, so
+/// shutdown under backlog skips remaining jobs instead of draining.
+fn worker_loop<F: FnMut(CollectorCmd)>(
+    cmd_rx: Receiver<CollectorCmd>,
+    stop: &AtomicBool,
+    mut handle: F,
+) {
+    while let Ok(cmd) = cmd_rx.recv() {
+        if stop.load(Ordering::SeqCst) || matches!(cmd, CollectorCmd::Shutdown) {
+            break;
+        }
+        handle(cmd);
     }
 }
 
@@ -95,16 +131,36 @@ pub fn spawn(app_dir: &Path) -> Collectors {
     let (cmd_tx, cmd_rx) = cmd_channel::<CollectorCmd>();
     let (msg_tx, msg_rx) = event_channel::<CollectorMsg>();
     let dropped = msg_tx.dropped_counter();
+    let stop = Arc::new(AtomicBool::new(false));
     if !available {
-        return Collectors { cmd_tx, msg_rx, available: false, dropped, handle: None };
+        return Collectors { cmd_tx, msg_rx, available: false, dropped, stop, handle: None };
     }
+    let worker_stop = Arc::clone(&stop);
     let handle = std::thread::Builder::new()
         .name("lekuvo-collectors".into())
         .spawn(move || {
             let mut cooldown_until: [Option<Instant>; 2] = [None, None];
-            while let Ok(cmd) = cmd_rx.recv() {
+            worker_loop(cmd_rx, &worker_stop, |cmd| {
+                // Batch expands to per-device runs inside the worker;
+                // stop is re-checked between devices.
+                let cmds: Vec<CollectorCmd> = match cmd {
+                    CollectorCmd::GhomeAll { action, ids } => ids
+                        .into_iter()
+                        .map(|id| CollectorCmd::Ghome {
+                            action: Some(action.clone()),
+                            id: Some(id),
+                        })
+                        .collect(),
+                    other => vec![other],
+                };
+                for cmd in cmds {
+                if worker_stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 let (slot, script, args): (usize, &Path, Vec<String>) = match cmd {
-                    CollectorCmd::Shutdown => break,
+                    // Shutdown/GhomeAll never reach here (worker_loop
+                    // stops, batch expands above); skip defensively.
+                    CollectorCmd::Shutdown | CollectorCmd::GhomeAll { .. } => continue,
                     CollectorCmd::Ai => (0, &ai, Vec::new()),
                     CollectorCmd::Ghome { action, id } => {
                         let mut args: Vec<String> = Vec::new();
@@ -159,10 +215,11 @@ pub fn spawn(app_dir: &Path) -> Collectors {
                     // (Disconnected receiver also lands here; the next
                     // cmd recv ends the loop when the app goes away.)
                 }
-            }
+                }
+            })
         })
         .expect("spawn collectors thread");
-    Collectors { cmd_tx, msg_rx, available: true, dropped, handle: Some(handle) }
+    Collectors { cmd_tx, msg_rx, available: true, dropped, stop, handle: Some(handle) }
 }
 
 /// A child process that is killed when dropped (timeout path).
@@ -473,5 +530,62 @@ mod workers_tests {
         );
         assert!(result.unwrap_err().contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod dot_pr2_tests {
+    use super::*;
+    use crate::ipc::cmd_channel;
+
+    #[test]
+    fn ghome_all_is_one_slot_in_nearly_full_queue() {
+        let (tx, rx) = cmd_channel::<CollectorCmd>();
+        // Fill 15 of 16 slots; per-device sends would partially apply.
+        for _ in 0..15 {
+            tx.try_send(CollectorCmd::Ai).unwrap();
+        }
+        let ids: Vec<String> = (0..8).map(|i| format!("dev{i}")).collect();
+        enqueue_ghome_all(&tx, "off", ids).expect("batch fits last slot");
+        // Queue now full: next batch fails visibly instead of partial.
+        assert!(enqueue_ghome_all(&tx, "on", vec!["dev0".into()]).is_err());
+        let mut batches = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if let CollectorCmd::GhomeAll { ids, .. } = cmd {
+                batches += 1;
+                assert_eq!(ids.len(), 8);
+            }
+        }
+        assert_eq!(batches, 1);
+    }
+
+    #[test]
+    fn shutdown_under_backlog_skips_queued_jobs() {
+        let (tx, rx) = cmd_channel::<CollectorCmd>();
+        for _ in 0..16 {
+            tx.try_send(CollectorCmd::Ai).unwrap();
+        }
+        let stop = AtomicBool::new(true); // shutdown requested, queue full
+        let mut handled = 0;
+        worker_loop(rx, &stop, |_| handled += 1);
+        assert_eq!(handled, 0);
+    }
+
+    #[test]
+    fn stop_mid_backlog_halts_remaining_jobs() {
+        let (tx, rx) = cmd_channel::<CollectorCmd>();
+        for _ in 0..8 {
+            tx.try_send(CollectorCmd::Ai).unwrap();
+        }
+        drop(tx);
+        let stop = AtomicBool::new(false);
+        let mut handled = 0;
+        worker_loop(rx, &stop, |_| {
+            handled += 1;
+            if handled == 3 {
+                stop.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(handled, 3);
     }
 }

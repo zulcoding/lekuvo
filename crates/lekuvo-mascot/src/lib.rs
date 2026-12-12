@@ -468,18 +468,25 @@ impl Strip {
 /// a skin's strip is decoded and tinted the first time that skin
 /// actually displays the full variant, and `set_skin` never has to
 /// re-tint (or even decode) a strip nobody is looking at.
+///
+/// Retention is bounded to ONE palette: there is a single cell, and
+/// `set_skin` evicts it, so decoded full strips for inactive skins
+/// (~30 MiB per palette across all moods) are dropped instead of
+/// accumulating for the whole session. Switching back re-decodes.
 struct LazyStrip {
     dir: PathBuf,
     mood_name: String,
     frame_count: u32,
     duration_ms: u64,
     looping: bool,
-    cells: [OnceLock<Option<Strip>>; 4],
+    /// Decoded strip for the store's current skin only; reset by
+    /// `set_skin` on every skin change.
+    cell: OnceLock<Option<Strip>>,
 }
 
 impl LazyStrip {
     fn strip(&self, skin: Skin) -> Option<&Strip> {
-        self.cells[skin.index()]
+        self.cell
             .get_or_init(|| {
                 let mut strip = decode_strip(
                     &self.dir,
@@ -540,16 +547,6 @@ impl Skin {
             "sunset" => Skin::Sunset,
             "dusk" => Skin::Dusk,
             _ => Skin::Classic,
-        }
-    }
-
-    /// Stable index for per-skin lazy cells.
-    fn index(self) -> usize {
-        match self {
-            Skin::Classic => 0,
-            Skin::Meadow => 1,
-            Skin::Sunset => 2,
-            Skin::Dusk => 3,
         }
     }
 
@@ -723,7 +720,7 @@ impl SpriteStore {
                                 frame_count: entry.frames,
                                 duration_ms: entry.duration_ms,
                                 looping: entry.loops,
-                                cells: std::array::from_fn(|_| OnceLock::new()),
+                                cell: OnceLock::new(),
                             },
                         );
                     }
@@ -746,11 +743,15 @@ impl SpriteStore {
 
     /// Re-tints the compact strips to `skin`. Frames are recolored
     /// from the untouched base copies, so repeated switches are
-    /// stable. Full strips need no work here: each skin's lazy cell
-    /// decodes already tinted on first use.
+    /// stable. Full strips are evicted (single-cell cache, see
+    /// [`LazyStrip`]): the new skin's strip decodes already tinted
+    /// on first use, and the old palette's memory is released.
     pub fn set_skin(&mut self, skin: Skin) {
         if skin == self.skin {
             return;
+        }
+        for lazy in self.full.values_mut() {
+            lazy.cell = OnceLock::new();
         }
         let delta = skin.hue_delta();
         for (key, base) in &self.base {
@@ -822,12 +823,11 @@ impl SpriteStore {
             .unwrap_or(u64::MAX)
     }
 
-    /// Whether `mood`'s full strip has been decoded for `skin` yet.
+    /// Whether `mood`'s full strip is currently retained for `skin`.
+    /// Only the active skin can be retained (single-cell cache).
     #[cfg(test)]
     fn full_decoded(&self, mood: Mood, skin: Skin) -> bool {
-        self.full
-            .get(&mood)
-            .is_some_and(|s| s.cells[skin.index()].get().is_some())
+        skin == self.skin && self.full.get(&mood).is_some_and(|s| s.cell.get().is_some())
     }
 }
 
@@ -1161,11 +1161,30 @@ mod tests {
         assert!(store.full_decoded(Mood::Lazy, Skin::Classic));
         assert!(!store.full_decoded(Mood::Lazy, Skin::Meadow));
 
-        // A skin switch decodes+tints its own cell on demand.
+        // A skin switch evicts the old palette immediately, then
+        // decodes+tints the new one on demand.
         store.set_skin(Skin::Meadow);
+        assert!(
+            !store.full_decoded(Mood::Lazy, Skin::Classic),
+            "classic palette must be evicted on skin change"
+        );
+        assert!(!store.full_decoded(Mood::Lazy, Skin::Meadow));
         let (rgba, _, _) = store.frame(Mood::Lazy, "full", 0).unwrap();
         assert_ne!(&rgba[0..4], &[30, 80, 220, 255], "meadow tints full");
         assert!(store.full_decoded(Mood::Lazy, Skin::Meadow));
+
+        // Retention stays bounded to the active palette no matter
+        // how many skins are visited in a session.
+        for skin in [Skin::Sunset, Skin::Dusk, Skin::Classic] {
+            store.set_skin(skin);
+            assert!(store.frame(Mood::Lazy, "full", 0).is_some());
+            let retained = [Skin::Classic, Skin::Meadow, Skin::Sunset, Skin::Dusk]
+                .iter()
+                .filter(|&&s| store.full_decoded(Mood::Lazy, s))
+                .count();
+            assert_eq!(retained, 1, "only the active palette is retained");
+            assert!(store.full_decoded(Mood::Lazy, skin));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

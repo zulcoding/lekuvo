@@ -1,0 +1,372 @@
+//! Lekuvo egui shell — phase 1 spike (Rizky decision 2026-12-12:
+//! tetap egui, overriding option B).
+//!
+//! Rendering route: egui layout/paint -> `epaint` tessellation ->
+//! software triangle rasterizer into an RGBA buffer ->
+//! `OverlayHost::present_rgba` unchanged. No wgpu/glow surface, no
+//! GPU driver dependency, fully headless-benchable. The notch surface
+//! is small (760x560 stage, card far smaller), so CPU raster is the
+//! simple best-practice fit; if the bench gate fails, egui-wgpu on a
+//! host surface is the fallback (host work, phase 2 decision).
+//!
+//! Strangler: VelquView app remains the live binary; this crate is
+//! exercised via the `egui_bench` example until panels port over.
+
+pub mod frame_pacing;
+
+use egui::{Color32, Context, FontId, Pos2, RawInput, Rect, Shape, Stroke, Vec2};
+use lekuvo_mascot::motion::{MascotImpulse, MascotMotion, MascotTransform};
+
+pub const STAGE_W: u32 = 760;
+pub const STAGE_H: u32 = 560;
+const PILL: (f32, f32) = (220.0, 44.0);
+const CARD: (f32, f32) = (420.0, 300.0);
+
+/// Critically-damped-ish spring for the pill<->card morph.
+/// Expand k=320 c=24, collapse k=420 c=36 (Stream B B1 values).
+#[derive(Clone, Copy)]
+struct Spring {
+    x: f32,
+    v: f32,
+    target: f32,
+    k: f32,
+    c: f32,
+}
+
+impl Spring {
+    fn new(x: f32) -> Self {
+        Self { x, v: 0.0, target: x, k: 320.0, c: 24.0 }
+    }
+    fn set_target(&mut self, target: f32, expand: bool) {
+        self.target = target;
+        if expand {
+            self.k = 320.0;
+            self.c = 24.0;
+        } else {
+            self.k = 420.0;
+            self.c = 36.0;
+        }
+    }
+    fn step(&mut self, dt: f32) {
+        // Semi-implicit Euler, dt clamped like MascotMotion.
+        let dt = dt.min(0.05);
+        let a = -self.k * (self.x - self.target) - self.c * self.v;
+        self.v += a * dt;
+        self.x += self.v * dt;
+        if (self.x - self.target).abs() < 0.001 && self.v.abs() < 0.001 {
+            self.x = self.target;
+            self.v = 0.0;
+        }
+    }
+    fn settled(&self) -> bool {
+        self.x == self.target && self.v == 0.0
+    }
+}
+
+pub struct Shell {
+    ctx: Context,
+    morph: Spring, // 0 = pill, 1 = card
+    expanded: bool,
+    pub motion: MascotMotion,
+    pending_impulse: Option<MascotImpulse>,
+    pub mascot_transform: MascotTransform,
+    pub clock: String,
+    font_tex: Vec<u8>,
+    font_w: usize,
+    font_h: usize,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shell {
+    pub fn new() -> Self {
+        Self {
+            ctx: Context::default(),
+            morph: Spring::new(0.0),
+            expanded: false,
+            motion: MascotMotion::default(),
+            pending_impulse: None,
+            mascot_transform: MascotTransform::IDENTITY,
+            clock: "12:00".to_owned(),
+            font_tex: Vec::new(),
+            font_w: 0,
+            font_h: 0,
+        }
+    }
+
+    pub fn set_expanded(&mut self, expanded: bool) {
+        if expanded != self.expanded {
+            self.expanded = expanded;
+            self.morph.set_target(if expanded { 1.0 } else { 0.0 }, expanded);
+            self.pending_impulse = Some(if expanded {
+                MascotImpulse::OnExpand
+            } else {
+                MascotImpulse::OnCollapse
+            });
+        }
+    }
+
+    pub fn animating(&self) -> bool {
+        !self.morph.settled()
+    }
+
+    /// Current card rect (centered top of stage).
+    pub fn card_rect(&self) -> Rect {
+        let t = self.morph.x.clamp(-0.05, 1.05);
+        let w = PILL.0 + (CARD.0 - PILL.0) * t;
+        let h = PILL.1 + (CARD.1 - PILL.1) * t;
+        let x = (STAGE_W as f32 - w) / 2.0;
+        Rect::from_min_size(Pos2::new(x, 8.0), Vec2::new(w, h))
+    }
+
+    /// Mascot slot rect inside the card (bottom-center anchored blit).
+    pub fn mascot_rect(&self) -> (i32, i32, u32, u32) {
+        let r = self.card_rect();
+        let size = 40.0 + 52.0 * self.morph.x.clamp(0.0, 1.0);
+        let x = r.center().x - size / 2.0;
+        let y = r.bottom() - size - 6.0;
+        (x as i32, y as i32, size as u32, size as u32)
+    }
+
+    /// One frame: step springs, build egui UI, rasterize into `rgba`
+    /// (STAGE_W x STAGE_H x 4, cleared transparent). Mascot blit is
+    /// the caller's job (sprite store lives in the app), applied to
+    /// `mascot_rect()` transformed by `motion`.
+    pub fn render(&mut self, dt: f32, rgba: &mut [u8]) {
+        self.morph.step(dt);
+        self.mascot_transform = self.motion.update(dt * 1000.0, self.pending_impulse.take());
+        let card = self.card_rect();
+        let t = self.morph.x.clamp(0.0, 1.0);
+        let clock = self.clock.clone();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(STAGE_W as f32, STAGE_H as f32),
+            )),
+            ..Default::default()
+        };
+        let out = self.ctx.run(input, |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let radius = 22.0 - 6.0 * t;
+            painter.add(Shape::rect_filled(
+                card,
+                egui::CornerRadius::same(radius as u8),
+                Color32::from_rgb(17, 24, 39),
+            ));
+            painter.add(Shape::rect_stroke(
+                card,
+                egui::CornerRadius::same(radius as u8),
+                Stroke::new(1.0_f32, Color32::from_rgb(55, 65, 81)),
+                egui::StrokeKind::Inside,
+            ));
+            // Clock: pill center when collapsed, card header when open.
+            let clock_pos = Pos2::new(card.center().x, card.top() + 22.0);
+            painter.text(
+                clock_pos,
+                egui::Align2::CENTER_CENTER,
+                &clock,
+                FontId::proportional(20.0 + 14.0 * t),
+                Color32::WHITE,
+            );
+            if t > 0.5 {
+                // Content staging: fade in after morph midpoint.
+                let a = ((t - 0.5) * 2.0 * 255.0) as u8;
+                let tabs = ["Music", "AI", "Home", "Noise", "Focus", "Board"];
+                for (i, tab) in tabs.iter().enumerate() {
+                    let x = card.left() + 36.0 + i as f32 * 62.0;
+                    painter.text(
+                        Pos2::new(x, card.top() + 64.0),
+                        egui::Align2::CENTER_CENTER,
+                        tab,
+                        FontId::proportional(13.0),
+                        Color32::from_rgba_unmultiplied(209, 213, 219, a),
+                    );
+                }
+                painter.text(
+                    Pos2::new(card.center().x, card.top() + 120.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Lekuvo egui shell",
+                    FontId::proportional(16.0),
+                    Color32::from_rgba_unmultiplied(156, 163, 175, a),
+                );
+            }
+        });
+        // Apply font texture updates.
+        for (id, delta) in &out.textures_delta.set {
+            if *id == egui::TextureId::default() {
+                let [w, h] = delta.image.size();
+                if let egui::ImageData::Font(font) = &delta.image {
+                    if let Some([px, py]) = delta.pos {
+                        for row in 0..h {
+                            for col in 0..w {
+                                let v = font.pixels[row * w + col];
+                                let idx = (py + row) * self.font_w + (px + col);
+                                if idx < self.font_tex.len() {
+                                    self.font_tex[idx] = (v * 255.0) as u8;
+                                }
+                            }
+                        }
+                    } else {
+                        self.font_w = w;
+                        self.font_h = h;
+                        self.font_tex =
+                            font.pixels.iter().map(|v| (v * 255.0) as u8).collect();
+                    }
+                }
+            }
+        }
+        let prims = self.ctx.tessellate(out.shapes, 1.0);
+        rasterize(&prims, &self.font_tex, self.font_w, self.font_h, rgba);
+    }
+}
+
+/// Software rasterizer for epaint meshes: scanline fill with
+/// incremental barycentric weights, vertex-color interpolation and
+/// font-atlas alpha sampling. Premultiplied-alpha "over" onto
+/// transparent black. Only the union of clip rects is cleared.
+fn rasterize(
+    prims: &[egui::ClippedPrimitive],
+    font_tex: &[u8],
+    font_w: usize,
+    font_h: usize,
+    rgba: &mut [u8],
+) {
+    // Clear only rows touched by primitives (card area, not stage).
+    let mut clear_y0 = STAGE_H as i32;
+    let mut clear_y1 = 0i32;
+    for prim in prims {
+        clear_y0 = clear_y0.min(prim.clip_rect.top().floor() as i32);
+        clear_y1 = clear_y1.max(prim.clip_rect.bottom().ceil() as i32);
+    }
+    let y0 = clear_y0.clamp(0, STAGE_H as i32) as usize;
+    let y1 = clear_y1.clamp(0, STAGE_H as i32) as usize;
+    if y1 > y0 {
+        rgba[y0 * STAGE_W as usize * 4..y1 * STAGE_W as usize * 4].fill(0);
+    }
+    for prim in prims {
+        let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
+            continue;
+        };
+        let clip = prim.clip_rect;
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let v = [
+                &mesh.vertices[tri[0] as usize],
+                &mesh.vertices[tri[1] as usize],
+                &mesh.vertices[tri[2] as usize],
+            ];
+            let (x0, y0) = (v[0].pos.x, v[0].pos.y);
+            let (x1, y1) = (v[1].pos.x, v[1].pos.y);
+            let (x2, y2) = (v[2].pos.x, v[2].pos.y);
+            let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+            if area.abs() < f32::EPSILON {
+                continue;
+            }
+            let inv_area = 1.0 / area;
+            // Barycentric weights as linear functions: w = a*fx + b*fy + c
+            let wa = ((y1 - y2) * inv_area, (x2 - x1) * inv_area);
+            let wb = ((y2 - y0) * inv_area, (x0 - x2) * inv_area);
+            let min_y = y0.min(y1).min(y2).floor().max(clip.top()).max(0.0) as i32;
+            let max_y = y0.max(y1).max(y2).ceil().min(clip.bottom()).min(STAGE_H as f32) as i32;
+            let solid = v[0].color == v[1].color && v[1].color == v[2].color
+                && v.iter().all(|vert| vert.uv.x == 0.0 && vert.uv.y == 0.0);
+            for py in min_y..max_y {
+                let fy = py as f32 + 0.5;
+                // X span of triangle at this row via edge intersections.
+                let mut xs = [f32::MAX, f32::MIN];
+                for (ax, ay, bx, by) in [(x0, y0, x1, y1), (x1, y1, x2, y2), (x2, y2, x0, y0)] {
+                    if (ay <= fy && by > fy) || (by <= fy && ay > fy) {
+                        let x = ax + (fy - ay) / (by - ay) * (bx - ax);
+                        xs[0] = xs[0].min(x);
+                        xs[1] = xs[1].max(x);
+                    }
+                }
+                if xs[0] > xs[1] {
+                    continue;
+                }
+                let min_x = xs[0].floor().max(clip.left()).max(0.0) as i32;
+                let max_x = xs[1].ceil().min(clip.right()).min(STAGE_W as f32) as i32;
+                let row = (py as u32 * STAGE_W) as usize * 4;
+                if solid {
+                    let c = v[0].color;
+                    let sa = c.a() as f32 / 255.0;
+                    for px in min_x..max_x {
+                        let idx = row + px as usize * 4;
+                        rgba[idx] = (c.r() as f32 + rgba[idx] as f32 * (1.0 - sa)) as u8;
+                        rgba[idx + 1] = (c.g() as f32 + rgba[idx + 1] as f32 * (1.0 - sa)) as u8;
+                        rgba[idx + 2] = (c.b() as f32 + rgba[idx + 2] as f32 * (1.0 - sa)) as u8;
+                        rgba[idx + 3] = (c.a() as f32 + rgba[idx + 3] as f32 * (1.0 - sa)).min(255.0) as u8;
+                    }
+                    continue;
+                }
+                for px in min_x..max_x {
+                    let fx = px as f32 + 0.5;
+                    let w0 = wa.0 * (fx - x0) + wa.1 * (fy - y0) + 1.0;
+                    let w1 = wb.0 * (fx - x1) + wb.1 * (fy - y1) + 1.0;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -0.01 || w1 < -0.01 || w2 < -0.01 {
+                        continue;
+                    }
+                    let mut col = [0f32; 4];
+                    for (i, vert) in v.iter().enumerate() {
+                        let w = [w0, w1, w2][i];
+                        let c = vert.color;
+                        col[0] += w * c.r() as f32;
+                        col[1] += w * c.g() as f32;
+                        col[2] += w * c.b() as f32;
+                        col[3] += w * c.a() as f32;
+                    }
+                    let uv_u = w0 * v[0].uv.x + w1 * v[1].uv.x + w2 * v[2].uv.x;
+                    let uv_v = w0 * v[0].uv.y + w1 * v[1].uv.y + w2 * v[2].uv.y;
+                    if font_w > 0 && (uv_u > 0.0 || uv_v > 0.0) {
+                        let tx = ((uv_u * font_w as f32) as usize).min(font_w - 1);
+                        let ty = ((uv_v * font_h as f32) as usize).min(font_h - 1);
+                        let a = font_tex[ty * font_w + tx] as f32 / 255.0;
+                        col[0] *= a;
+                        col[1] *= a;
+                        col[2] *= a;
+                        col[3] *= a;
+                    }
+                    let idx = row + px as usize * 4;
+                    let sa = (col[3] / 255.0).clamp(0.0, 1.0);
+                    for ch in 0..3 {
+                        rgba[idx + ch] =
+                            (col[ch].clamp(0.0, 255.0) + rgba[idx + ch] as f32 * (1.0 - sa)) as u8;
+                    }
+                    rgba[idx + 3] =
+                        (col[3] + rgba[idx + 3] as f32 * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn morph_settles_and_renders() {
+        let mut shell = Shell::new();
+        let mut rgba = vec![0u8; (STAGE_W * STAGE_H * 4) as usize];
+        shell.set_expanded(true);
+        for _ in 0..120 {
+            shell.render(1.0 / 60.0, &mut rgba);
+        }
+        assert!(!shell.animating());
+        let r = shell.card_rect();
+        assert!((r.width() - CARD.0).abs() < 1.0);
+        // Card center pixel is opaque dark.
+        let idx = ((100 * STAGE_W + STAGE_W / 2) * 4) as usize;
+        assert_eq!(rgba[idx + 3], 255);
+        shell.set_expanded(false);
+        for _ in 0..120 {
+            shell.render(1.0 / 60.0, &mut rgba);
+        }
+        assert!(!shell.animating());
+        assert!((shell.card_rect().width() - PILL.0).abs() < 1.0);
+    }
+}

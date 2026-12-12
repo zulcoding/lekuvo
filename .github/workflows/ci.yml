@@ -47,14 +47,12 @@ jobs:
         continue-on-error: true
         run: cargo fmt --all -- --check
 
-      # One lint allowed for now: clippy::chunks_exact_to_as_chunks has
-      # 3 pre-existing sites in lekuvo-host (verified locally; clippy
-      # lints workspace dependencies, so excluding the package does
-      # not help). Drop the -A once those are fixed.
+      # NOTE: clippy::chunks_exact_to_as_chunks (3 pre-existing sites in
+      # lekuvo-host, fixed in Stream C) does not exist in the pinned
+      # 1.96 clippy, so no -A allow here: -D warnings would turn the
+      # unknown lint itself into an error (E0602, seen in run 48953227135).
       - name: Clippy (deny warnings)
-        run: >
-          cargo clippy --workspace --all-targets --
-          -D warnings -A clippy::chunks_exact_to_as_chunks
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
         run: cargo test --workspace

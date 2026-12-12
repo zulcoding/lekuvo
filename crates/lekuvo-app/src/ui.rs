@@ -239,7 +239,7 @@ pub(crate) fn send_ghome_all(view: &mut VelquView, collectors: &collectors::Coll
             if let ReactiveValue::String(device_id) = state.get_path(&format!("home.d{slot}.id"))
                 && !device_id.is_empty()
             {
-                let _ = collectors.cmd_tx.send(CollectorCmd::Ghome {
+                let _ = collectors.cmd_tx.try_send(CollectorCmd::Ghome {
                     action: Some(action.to_owned()),
                     id: Some(device_id),
                 });

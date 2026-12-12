@@ -73,7 +73,7 @@ pub(crate) fn run() {
     let (art_tx, art_rx) = extras::spawn_art();
     let (lyrics_tx, lyrics_rx) = extras::spawn_lyrics();
     // AI quota + Google Home collectors (python sidecars, off-thread).
-    let collectors = collectors::spawn(&app_dir);
+    let mut collectors = collectors::spawn(&app_dir);
     if !collectors.available {
         eprintln!("lekuvo: collectors not found; AI and Home panels stay empty");
     }
@@ -425,8 +425,8 @@ pub(crate) fn run() {
                     let key = format!("{}|{}", title, artist);
                     if key != track_key {
                         track_key = key.clone();
-                        let _ = art_tx.send((key.clone(), snapshot.art_url.clone()));
-                        let _ = lyrics_tx.send((
+                        let _ = art_tx.try_send((key.clone(), snapshot.art_url.clone()));
+                        let _ = lyrics_tx.try_send((
                             key.clone(),
                             title.clone(),
                             artist.clone(),
@@ -648,11 +648,11 @@ pub(crate) fn run() {
         if collectors.available {
             if now.duration_since(last_ai_poll) >= AI_POLL {
                 last_ai_poll = now;
-                let _ = collectors.cmd_tx.send(CollectorCmd::Ai);
+                let _ = collectors.cmd_tx.try_send(CollectorCmd::Ai);
             }
             if now.duration_since(last_ghome_poll) >= GHOME_POLL {
                 last_ghome_poll = now;
-                let _ = collectors.cmd_tx.send(CollectorCmd::Ghome { action: None, id: None });
+                let _ = collectors.cmd_tx.try_send(CollectorCmd::Ghome { action: None, id: None });
                 let _ = view.write_state("home.busy", ReactiveValue::Bool(true));
             }
             while let Ok(message) = collectors.msg_rx.try_recv() {
@@ -716,13 +716,13 @@ pub(crate) fn run() {
             if let velqu_view::Event::Click { target } = event {
                 match target.id.as_deref() {
                     Some("btn-play") => {
-                        let _ = media.commands.send(lekuvo_media::MediaCommand::PlayPause);
+                        let _ = media.commands.try_send(lekuvo_media::MediaCommand::PlayPause);
                     }
                     Some("btn-next") => {
-                        let _ = media.commands.send(lekuvo_media::MediaCommand::Next);
+                        let _ = media.commands.try_send(lekuvo_media::MediaCommand::Next);
                     }
                     Some("btn-prev") => {
-                        let _ = media.commands.send(lekuvo_media::MediaCommand::Previous);
+                        let _ = media.commands.try_send(lekuvo_media::MediaCommand::Previous);
                     }
                     Some(id) if id.starts_with("noise-") => {
                         let sound = id.trim_start_matches("noise-").to_owned();
@@ -739,7 +739,7 @@ pub(crate) fn run() {
                         // Click-to-seek: segment i targets (i+0.5)/10.
                         if let Ok(segment) = id.trim_start_matches("seek-").parse::<usize>() {
                             let fraction = (segment as f64 + 0.5) / 10.0;
-                            let _ = media.commands.send(lekuvo_media::MediaCommand::Seek(fraction));
+                            let _ = media.commands.try_send(lekuvo_media::MediaCommand::Seek(fraction));
                             // Re-stamp from the new position immediately.
                             media_stamped = now;
                             media_pos_us =
@@ -900,7 +900,7 @@ pub(crate) fn run() {
                     }
                     Some("tab-ai") | Some("btn-ai-refresh") => {
                         if collectors.available {
-                            let _ = collectors.cmd_tx.send(CollectorCmd::Ai);
+                            let _ = collectors.cmd_tx.try_send(CollectorCmd::Ai);
                             last_ai_poll = now;
                         }
                     }
@@ -908,7 +908,7 @@ pub(crate) fn run() {
                         if collectors.available {
                             let _ = collectors
                                 .cmd_tx
-                                .send(CollectorCmd::Ghome { action: None, id: None });
+                                .try_send(CollectorCmd::Ghome { action: None, id: None });
                             let _ = view.write_state("home.busy", ReactiveValue::Bool(true));
                             last_ghome_poll = now;
                         }
@@ -924,7 +924,7 @@ pub(crate) fn run() {
                                 state.get_path(&format!("home.d{index}.id"))
                             && !device_id.is_empty()
                         {
-                            let _ = collectors.cmd_tx.send(CollectorCmd::Ghome {
+                            let _ = collectors.cmd_tx.try_send(CollectorCmd::Ghome {
                                 action: Some("toggle".to_owned()),
                                 id: Some(device_id),
                             });
@@ -1200,6 +1200,14 @@ pub(crate) fn run() {
         }
     }
 
+    if std::env::var_os("LEKUVO_DEBUG").is_some() {
+        eprintln!(
+            "lekuvo: dropped worker events media={} collectors={}",
+            media.dropped_events(),
+            collectors.dropped_events()
+        );
+    }
+    collectors.shutdown();
     save_settings(&settings);
 }
 

@@ -5,8 +5,32 @@
 //! the application wake the worker immediately through a timed wait, so
 //! clicks on transport controls execute with sub-millisecond latency.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
+
+/// Bounded channel capacities (C3): events latest-wins, commands
+/// `try_send` so the UI loop never blocks on the worker.
+pub const WORKER_EVENT_CAP: usize = 32;
+pub const WORKER_CMD_CAP: usize = 16;
+
+/// Latest-wins event sender with a dropped counter (std channels
+/// cannot evict, so a full queue drops the new value; the consumer
+/// drains to the newest queued snapshot).
+#[derive(Clone)]
+struct LatestWins<T> {
+    tx: SyncSender<T>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl<T> LatestWins<T> {
+    fn try_send(&self, value: T) {
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(value) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 use zbus::blocking::Connection;
 use zbus::zvariant::Value;
@@ -44,25 +68,48 @@ pub enum MediaCommand {
     Seek(f64),
 }
 
-/// Handles to the media worker.
+/// Handles to the media worker. Dropping the handle requests
+/// worker shutdown (flag + channel disconnect).
 pub struct MediaHandle {
     /// Snapshots on change (never duplicates).
     pub updates: Receiver<Option<MediaSnapshot>>,
-    /// Transport commands; dropped commands (no player) are ignored.
-    pub commands: Sender<MediaCommand>,
+    /// Transport commands (bounded; use `try_send`); dropped
+    /// commands (no player / full queue) are ignored.
+    pub commands: SyncSender<MediaCommand>,
+    dropped: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl MediaHandle {
+    /// Snapshots dropped because the event channel was full.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for MediaHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Spawns the MPRIS worker thread.
 pub fn spawn() -> MediaHandle {
-    let (update_tx, update_rx) = channel();
-    let (command_tx, command_rx) = channel();
+    let (update_tx, update_rx) = sync_channel(WORKER_EVENT_CAP);
+    let (command_tx, command_rx) = sync_channel(WORKER_CMD_CAP);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let updates = LatestWins { tx: update_tx, dropped: dropped.clone() };
+    let worker_shutdown = shutdown.clone();
     std::thread::Builder::new()
         .name("lekuvo-media".into())
-        .spawn(move || worker(update_tx, command_rx))
+        .spawn(move || worker(updates, command_rx, worker_shutdown))
         .expect("spawn media thread");
     MediaHandle {
         updates: update_rx,
         commands: command_tx,
+        dropped,
+        shutdown,
     }
 }
 
@@ -79,18 +126,18 @@ fn identity(snapshot: &MediaSnapshot) -> (bool, String, String, i64, f64, String
     )
 }
 
-fn worker(updates: Sender<Option<MediaSnapshot>>, commands: Receiver<MediaCommand>) {
+fn worker(updates: LatestWins<Option<MediaSnapshot>>, commands: Receiver<MediaCommand>, shutdown: Arc<AtomicBool>) {
     // Synthetic mode for demos and headless verification: no DBus, a
     // track whose position advances once per second.
     if std::env::var_os("LEKUVO_FAKE_MEDIA").is_some() {
-        fake_worker(updates);
+        fake_worker(updates, shutdown);
         return;
     }
     let connection = match Connection::session() {
         Ok(connection) => connection,
         Err(error) => {
             eprintln!("lekuvo-media: session bus unavailable: {error}");
-            let _ = updates.send(None);
+            updates.try_send(None);
             return;
         }
     };
@@ -102,6 +149,9 @@ fn worker(updates: Sender<Option<MediaSnapshot>>, commands: Receiver<MediaComman
     let mut next_poll = std::time::Instant::now();
 
     loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
         let now = std::time::Instant::now();
         if now >= next_poll {
             match poll_players(&connection) {
@@ -115,14 +165,14 @@ fn worker(updates: Sender<Option<MediaSnapshot>>, commands: Receiver<MediaComman
                     let resend = changed || snapshot.playing;
                     current_player = Some(name.clone());
                     if resend {
-                        let _ = updates.send(Some(snapshot.clone()));
+                        updates.try_send(Some(snapshot.clone()));
                         last = Some((name, id));
                     }
                 }
                 None => {
                     current_player = None;
                     if last.is_some() {
-                        let _ = updates.send(None);
+                        updates.try_send(None);
                         last = None;
                     }
                 }
@@ -151,7 +201,7 @@ fn worker(updates: Sender<Option<MediaSnapshot>>, commands: Receiver<MediaComman
 
 /// Demo/verification worker: an eternal "playing" track whose position
 /// advances once per second (no DBus involved).
-fn fake_worker(updates: Sender<Option<MediaSnapshot>>) {
+fn fake_worker(updates: LatestWins<Option<MediaSnapshot>>, shutdown: Arc<AtomicBool>) {
     let dur_us: i64 = 4 * 60 * 1_000_000;
     let mut pos_us: i64 = 41_000_000;
     loop {
@@ -164,8 +214,13 @@ fn fake_worker(updates: Sender<Option<MediaSnapshot>>) {
             rate: 1.0,
             art_url: String::new(),
         };
-        let _ = updates.send(Some(snapshot));
-        std::thread::sleep(Duration::from_secs(1));
+        updates.try_send(Some(snapshot));
+        for _ in 0..10 {
+            if shutdown.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         pos_us = (pos_us + 1_000_000).min(dur_us);
         if pos_us >= dur_us {
             pos_us = 0;

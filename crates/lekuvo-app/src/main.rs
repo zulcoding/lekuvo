@@ -15,13 +15,15 @@
 //! - `anim`: settled-card and damage-region geometry helpers.
 //! - `perf`: headless snapshots and morph/drag/tab benchmarks.
 //! - `app`: the main event loop (`run`).
-//! - `collectors` / `extras` / `noise`: sidecar workers.
+//! - `collectors` / `extras` / `noise`: sidecar workers (see `ipc`).
+//! - `ipc`: bounded worker-channel conventions (C3).
 
 mod anim;
 mod app;
 mod collectors;
 mod config;
 mod extras;
+mod ipc;
 mod noise;
 mod perf;
 mod state;

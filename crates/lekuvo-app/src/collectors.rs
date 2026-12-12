@@ -4,12 +4,28 @@
 //! `~/.config/ai-usage-monitor` and `~/.config/google-home-panel`.
 //!
 //! The scripts are invoked on a worker thread; the main loop sends
-//! commands and polls results over channels, so a slow collector never
-//! blocks rendering. Missing scripts disable the worker permanently
-//! (`has_collectors() == false`) instead of erroring on every poll.
+//! commands and polls results over bounded channels (C3: commands
+//! cap 16 `try_send`, events cap 32 latest-wins + dropped counter),
+//! so a slow collector never blocks rendering. Each script run has a
+//! hard 5s timeout — the child is killed, and that collector cools
+//! down for 30s before it may spawn again. Missing scripts disable
+//! the worker permanently (`available == false`) instead of erroring
+//! on every poll.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+use crate::ipc::{cmd_channel, event_channel};
+
+/// Hard timeout for one collector script run.
+pub const COLLECTOR_TIMEOUT: Duration = Duration::from_secs(5);
+/// After a timeout, the same collector is not respawned for this long.
+pub const COLLECTOR_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// One request to a collector script.
 #[derive(Debug, Clone)]
@@ -19,6 +35,8 @@ pub enum CollectorCmd {
     /// Google Home status or device action (`ghome-collector.py`).
     /// `action`: None = status, "toggle"/"on"/"off" (with device id).
     Ghome { action: Option<String>, id: Option<String> },
+    /// Stop the worker thread (bounded join via `Collectors::shutdown`).
+    Shutdown,
 }
 
 /// One collector result.
@@ -29,10 +47,39 @@ pub enum CollectorMsg {
 }
 
 pub struct Collectors {
-    pub cmd_tx: Sender<CollectorCmd>,
+    pub cmd_tx: SyncSender<CollectorCmd>,
     pub msg_rx: Receiver<CollectorMsg>,
     /// False when neither script exists next to the app dir.
     pub available: bool,
+    dropped: Arc<AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Collectors {
+    /// Events dropped because the bounded event channel was full.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Requests shutdown and joins the worker with a bound (a run in
+    /// flight is killed by its 5s timeout, so 6s is enough).
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.try_send(CollectorCmd::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = handle.join();
+                let _ = done_tx.send(());
+            });
+            let _ = done_rx.recv_timeout(COLLECTOR_TIMEOUT + Duration::from_secs(1));
+        }
+    }
+}
+
+impl Drop for Collectors {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.try_send(CollectorCmd::Shutdown);
+    }
 }
 
 /// Where the collector scripts live: `app/collectors/<script>`.
@@ -45,19 +92,20 @@ pub fn spawn(app_dir: &Path) -> Collectors {
     let ai = collector_path(app_dir, "ai-collector.py");
     let ghome = collector_path(app_dir, "ghome-collector.py");
     let available = ai.exists() && ghome.exists();
-    let (cmd_tx, cmd_rx) = channel::<CollectorCmd>();
-    let (msg_tx, msg_rx) = channel::<CollectorMsg>();
+    let (cmd_tx, cmd_rx) = cmd_channel::<CollectorCmd>();
+    let (msg_tx, msg_rx) = event_channel::<CollectorMsg>();
+    let dropped = msg_tx.dropped_counter();
     if !available {
-        return Collectors { cmd_tx, msg_rx, available: false };
+        return Collectors { cmd_tx, msg_rx, available: false, dropped, handle: None };
     }
-    let ai_path = ai.clone();
-    let ghome_path = ghome.clone();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("lekuvo-collectors".into())
         .spawn(move || {
+            let mut cooldown_until: [Option<Instant>; 2] = [None, None];
             while let Ok(cmd) = cmd_rx.recv() {
-                let result = match cmd {
-                    CollectorCmd::Ai => CollectorMsg::Ai(run_python(&ai_path, &[])),
+                let (slot, script, args): (usize, &Path, Vec<String>) = match cmd {
+                    CollectorCmd::Shutdown => break,
+                    CollectorCmd::Ai => (0, &ai, Vec::new()),
                     CollectorCmd::Ghome { action, id } => {
                         let mut args: Vec<String> = Vec::new();
                         match action.as_deref() {
@@ -69,48 +117,126 @@ pub fn spawn(app_dir: &Path) -> Collectors {
                                     args.push(device.to_owned());
                                 }
                                 None => {
-                                    let _ = msg_tx.send(CollectorMsg::Ghome(Err(format!(
+                                    msg_tx.try_send(CollectorMsg::Ghome(Err(format!(
                                         "{a} needs a device id"
                                     ))));
                                     continue;
                                 }
                             },
                             Some(other) => {
-                                let _ = msg_tx.send(CollectorMsg::Ghome(Err(format!(
+                                msg_tx.try_send(CollectorMsg::Ghome(Err(format!(
                                     "unknown ghome action {other:?}"
                                 ))));
                                 continue;
                             }
                         }
-                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                        CollectorMsg::Ghome(run_python(&ghome_path, &refs))
+                        (1, &ghome, args)
                     }
                 };
-                if msg_tx.send(result).is_err() {
-                    break;
+                if let Some(until) = cooldown_until[slot]
+                    && Instant::now() < until
+                {
+                    let err = Err("collector cooling down after timeout".to_owned());
+                    msg_tx.try_send(if slot == 0 {
+                        CollectorMsg::Ai(err)
+                    } else {
+                        CollectorMsg::Ghome(err)
+                    });
+                    continue;
+                }
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let result = run_python(script, &refs, COLLECTOR_TIMEOUT);
+                if matches!(&result, Err(e) if e.contains("timed out")) {
+                    cooldown_until[slot] = Some(Instant::now() + COLLECTOR_COOLDOWN);
+                }
+                let msg = if slot == 0 {
+                    CollectorMsg::Ai(result)
+                } else {
+                    CollectorMsg::Ghome(result)
+                };
+                if !msg_tx.try_send(msg) && msg_tx.dropped() > 0 {
+                    // Event channel full: latest-wins drop, keep going.
+                    // (Disconnected receiver also lands here; the next
+                    // cmd recv ends the loop when the app goes away.)
                 }
             }
         })
         .expect("spawn collectors thread");
-    Collectors { cmd_tx, msg_rx, available: true }
+    Collectors { cmd_tx, msg_rx, available: true, dropped, handle: Some(handle) }
 }
 
-/// Runs one collector script with `python3 -I` and parses its JSON stdout.
-fn run_python(script: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
-    let out = std::process::Command::new("python3")
-        .arg("-I")
-        .arg(script)
-        .args(args)
-        .output()
-        .map_err(|e| format!("python3: {e}"))?;
-    if !out.status.success() {
+/// A child process that is killed when dropped (timeout path).
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs one collector script with `python3 -I`, hard-killing it after
+/// `timeout`, and parses its JSON stdout.
+fn run_python(script: &Path, args: &[&str], timeout: Duration) -> Result<serde_json::Value, String> {
+    let (status_ok, stdout, stderr) = run_with_timeout(
+        Command::new("python3").arg("-I").arg(script).args(args),
+        timeout,
+    )
+    .map_err(|e| format!("python3: {e}"))?;
+    if !status_ok {
         return Err(format!(
             "{} failed: {}",
             script.file_name().unwrap_or_default().to_string_lossy(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            stderr.trim()
         ));
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("collector json: {e}"))
+    serde_json::from_str(&stdout).map_err(|e| format!("collector json: {e}"))
+}
+
+/// Spawns `command`, drains stdout/stderr on reader threads (no pipe
+/// deadlock), and kills the child if it outlives `timeout`.
+/// Returns `(success, stdout, stderr)`; timeout is an `Err` whose
+/// message contains "timed out" (the cooldown trigger).
+fn run_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let mut child = KillOnDrop(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?,
+    );
+    let mut out_pipe = child.0.stdout.take().expect("stdout piped");
+    let mut err_pipe = child.0.stderr.take().expect("stderr piped");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = out_pipe.read_to_string(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = err_pipe.read_to_string(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // KillOnDrop kills + reaps on drop.
+                    return Err(format!("timed out after {timeout:?}"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok((status.success(), stdout, stderr))
 }
 
 /// Maps a used percentage to the reference quota color: mint below 80,
@@ -304,5 +430,48 @@ fn short_of(name: &str) -> String {
         chars[..2].iter().collect::<String>().to_uppercase()
     } else {
         name.chars().take(2).collect::<String>().to_uppercase()
+    }
+}
+
+#[cfg(test)]
+mod workers_tests {
+    use super::*;
+
+    #[test]
+    fn slow_collector_does_not_block_ui_tick() {
+        // A 300ms collector run happens on the worker; the UI-side
+        // tick (try_send + try_recv) must stay well under 50ms.
+        let dir = std::env::temp_dir().join("lekuvo-collector-test");
+        let collectors_dir = dir.join("collectors");
+        std::fs::create_dir_all(&collectors_dir).unwrap();
+        std::fs::write(
+            collectors_dir.join("ai-collector.py"),
+            "import time, json; time.sleep(0.3); print(json.dumps({'ok': True}))",
+        )
+        .unwrap();
+        std::fs::write(collectors_dir.join("ghome-collector.py"), "print('{}')").unwrap();
+        let mut collectors = spawn(&dir);
+        assert!(collectors.available);
+        let tick_start = Instant::now();
+        collectors.cmd_tx.try_send(CollectorCmd::Ai).unwrap();
+        let _ = collectors.msg_rx.try_recv();
+        assert!(tick_start.elapsed() < Duration::from_millis(50));
+        let msg = collectors
+            .msg_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("collector result");
+        assert!(matches!(msg, CollectorMsg::Ai(Ok(_))));
+        collectors.shutdown();
+    }
+
+    #[test]
+    fn timeout_kills_child() {
+        let start = Instant::now();
+        let result = run_with_timeout(
+            Command::new("python3").args(["-c", "import time; time.sleep(30)"]),
+            Duration::from_millis(200),
+        );
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

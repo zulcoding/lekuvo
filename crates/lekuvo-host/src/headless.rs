@@ -109,5 +109,10 @@ mod tests {
         let events = host.poll_events(0).unwrap();
         assert!(matches!(events[0], HostEvent::FocusChanged(true)));
         assert!(matches!(&events[1], HostEvent::KeyPress { text: Some(t), .. } if t == "a"));
+        // Release contract: focus actually drops + event emitted.
+        host.set_keyboard_focus(false).unwrap();
+        assert!(!host.keyboard_focus());
+        let events = host.poll_events(0).unwrap();
+        assert!(matches!(events[0], HostEvent::FocusChanged(false)));
     }
 }

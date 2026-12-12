@@ -570,6 +570,15 @@ impl NotchWindow {
 }
 
 /// X11 state bits -> Modifiers (Shift/Control/Mod1=Alt/Mod4=Super).
+/// X11 `PointerRoot` pseudo-window id for SetInputFocus.
+const POINTER_ROOT_WINDOW: u32 = 1;
+
+/// Release decision: hand focus to PointerRoot only when the
+/// overlay currently holds it. Pure for unit tests (no X server).
+fn focus_release_needed(current_focus: u32, overlay_wid: u32) -> bool {
+    current_focus == overlay_wid
+}
+
 fn modifiers(state: u16) -> Modifiers {
     Modifiers {
         shift: state & 0x0001 != 0,
@@ -879,16 +888,26 @@ impl OverlayHost for NotchWindow {
         Some(self.conn.stream().as_raw_fd())
     }
     fn set_keyboard_focus(&mut self, focus: bool) -> Result<(), HostError> {
+        use x11rb::protocol::xproto::InputFocus;
         if focus {
-            self.conn.set_input_focus(
-                x11rb::protocol::xproto::InputFocus::PARENT,
-                self.wid,
-                x11rb::CURRENT_TIME,
-            )?;
-            self.conn.flush()?;
+            self.conn
+                .set_input_focus(InputFocus::PARENT, self.wid, x11rb::CURRENT_TIME)?
+                .check()?;
+        } else {
+            // Real release (Dot PR#3): only hand off if we actually
+            // hold focus, so releasing never steals focus from the
+            // window the user already switched to. Handoff target
+            // is PointerRoot (focus window id 1), the standard
+            // "no explicit focus" state; the WM then applies its
+            // own policy on next activation.
+            let current = self.conn.get_input_focus()?.reply()?.focus;
+            if focus_release_needed(current, self.wid) {
+                self.conn
+                    .set_input_focus(InputFocus::POINTER_ROOT, POINTER_ROOT_WINDOW, x11rb::CURRENT_TIME)?
+                    .check()?;
+            }
         }
-        // Release: no explicit unfocus; focus returns to the WM's
-        // choice when another window is activated. Honest stub.
+        self.conn.flush()?;
         Ok(())
     }
 }
@@ -906,6 +925,14 @@ mod key_tests {
         assert_eq!(keysym_text(0xff0d), None, "Return is special");
         assert_eq!(keysym_text(0xff08), None, "BackSpace is special");
         assert_eq!(keysym_text(0), None);
+    }
+
+    #[test]
+    fn focus_release_only_when_overlay_holds_it() {
+        assert!(focus_release_needed(0x400001, 0x400001));
+        assert!(!focus_release_needed(0x400002, 0x400001), "user window focused: no steal");
+        assert!(!focus_release_needed(POINTER_ROOT_WINDOW, 0x400001));
+        assert!(!focus_release_needed(0, 0x400001), "None focus: nothing to release");
     }
 
     #[test]

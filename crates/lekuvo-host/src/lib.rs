@@ -203,10 +203,13 @@ pub trait OverlayHost {
     /// Pollable fd for the backend connection, when one exists.
     fn wake_fd(&self) -> Option<RawFd>;
     /// Requests/releases keyboard focus for text input (Todo/search
-    /// panels). Default: unsupported backend, no-op Ok — callers
-    /// must check `FocusChanged`/key events, not assume focus.
-    /// X11 backend implements it via `set_input_focus`; note the
-    /// overlay only receives keys while focused, and grabbing focus
+    /// panels). Contract: `true` requests focus for the overlay;
+    /// `false` MUST actually release it if the overlay holds it
+    /// (X11: hand off to PointerRoot, verified via GetInputFocus so
+    /// a release never steals focus from another window) — a
+    /// silent no-op release is a contract violation (Dot PR#3).
+    /// Default backend: unsupported, no-op Ok — callers must check
+    /// `FocusChanged`/key events, not assume focus. Grabbing focus
     /// from the user's app is a product decision for phase 2.
     fn set_keyboard_focus(&mut self, _focus: bool) -> Result<(), HostError> {
         Ok(())

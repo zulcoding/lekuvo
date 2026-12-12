@@ -630,12 +630,14 @@ mod tests {
                 (30.5, 30.5, c(255)),
                 (10.5, 30.5, c(if gradient { 0 } else { 255 })),
             ];
-            let mut mesh = Mesh::default();
-            mesh.vertices = verts
-                .iter()
-                .map(|&(x, y, color)| Vertex { pos: Pos2::new(x, y), uv: Pos2::ZERO, color })
-                .collect();
-            mesh.indices = vec![0, 1, 2, 0, 2, 3];
+            let mesh = Mesh {
+                vertices: verts
+                    .iter()
+                    .map(|&(x, y, color)| Vertex { pos: Pos2::new(x, y), uv: Pos2::ZERO, color })
+                    .collect(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                ..Default::default()
+            };
             let prims = vec![egui::ClippedPrimitive {
                 clip_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 100.0)),
                 primitive: Primitive::Mesh(mesh),

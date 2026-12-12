@@ -17,7 +17,8 @@
 //! the original pacing.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The twelve moods, named exactly as the kit defines them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -244,8 +245,7 @@ impl MoodController {
         };
         for (_, candidate) in &self.channels {
             if candidate.priority > result.priority
-                || (candidate.priority == result.priority
-                    && candidate.sequence > result.sequence)
+                || (candidate.priority == result.priority && candidate.sequence > result.sequence)
             {
                 result = *candidate;
             }
@@ -408,46 +408,109 @@ struct Strip {
     looping: bool,
 }
 
+/// Duration of one frame in a cycle of `count` frames.
+fn frame_ms(count: usize, duration_ms: u64) -> u64 {
+    if count == 0 {
+        return u64::MAX;
+    }
+    (duration_ms / count as u64).max(1)
+}
+
+fn frame_index(count: usize, duration_ms: u64, looping: bool, elapsed_ms: u64) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    if !looping && elapsed_ms >= duration_ms {
+        return count - 1;
+    }
+    ((elapsed_ms / frame_ms(count, duration_ms)) % count as u64) as usize
+}
+
+/// Milliseconds until the next frame boundary from `elapsed_ms`
+/// (used for redraw scheduling). A finished one-shot holds its
+/// final frame forever, so it owes no further redraws.
+fn ms_to_next_frame(count: usize, duration_ms: u64, looping: bool, elapsed_ms: u64) -> u64 {
+    let frame_ms = frame_ms(count, duration_ms);
+    if frame_ms == u64::MAX {
+        return u64::MAX;
+    }
+    if !looping && elapsed_ms >= duration_ms {
+        return u64::MAX;
+    }
+    frame_ms - (elapsed_ms % frame_ms)
+}
+
 impl Strip {
-    /// Duration of one frame in the cycle.
-    fn frame_ms(&self) -> u64 {
-        if self.frames.is_empty() {
-            return u64::MAX;
-        }
-        (self.duration_ms / self.frames.len() as u64).max(1)
-    }
-
     fn frame_index(&self, elapsed_ms: u64) -> usize {
-        if self.frames.len() <= 1 {
-            return 0;
-        }
-        if !self.looping && elapsed_ms >= self.duration_ms {
-            return self.frames.len() - 1;
-        }
-        ((elapsed_ms / self.frame_ms()) % self.frames.len() as u64) as usize
+        frame_index(
+            self.frames.len(),
+            self.duration_ms,
+            self.looping,
+            elapsed_ms,
+        )
     }
 
-    /// Milliseconds until the next frame boundary from `elapsed_ms`
-    /// (used for redraw scheduling). A finished one-shot holds its
-    /// final frame forever, so it owes no further redraws.
     fn ms_to_next_frame(&self, elapsed_ms: u64) -> u64 {
-        let frame_ms = self.frame_ms();
-        if frame_ms == u64::MAX {
-            return u64::MAX;
-        }
-        if !self.looping && elapsed_ms >= self.duration_ms {
-            return u64::MAX;
-        }
-        frame_ms - (elapsed_ms % frame_ms)
+        ms_to_next_frame(
+            self.frames.len(),
+            self.duration_ms,
+            self.looping,
+            elapsed_ms,
+        )
     }
 }
 
-/// The decoded `assets/mascot` directory.
+/// A `full`-variant strip that is decoded lazily on first use.
+///
+/// The full frames (288px, 12 moods x 8 frames) are only shown when
+/// the card is open, so decoding them at startup wastes memory and
+/// launch time for a pill that may never expand. One cell per skin:
+/// a skin's strip is decoded and tinted the first time that skin
+/// actually displays the full variant, and `set_skin` never has to
+/// re-tint (or even decode) a strip nobody is looking at.
+struct LazyStrip {
+    dir: PathBuf,
+    mood_name: String,
+    frame_count: u32,
+    duration_ms: u64,
+    looping: bool,
+    cells: [OnceLock<Option<Strip>>; 4],
+}
+
+impl LazyStrip {
+    fn strip(&self, skin: Skin) -> Option<&Strip> {
+        self.cells[skin.index()]
+            .get_or_init(|| {
+                let mut strip = decode_strip(
+                    &self.dir,
+                    &self.mood_name,
+                    "full",
+                    self.frame_count,
+                    self.duration_ms,
+                    self.looping,
+                )
+                .ok()?;
+                let delta = skin.hue_delta();
+                if delta != 0.0 {
+                    for frame in &mut strip.frames {
+                        tint_frame(frame, delta);
+                    }
+                }
+                Some(strip)
+            })
+            .as_ref()
+    }
+}
+
+/// The decoded `assets/mascot` directory. Compact strips decode
+/// eagerly at load (the pill is always visible); full strips decode
+/// lazily on first expanded use (see [`LazyStrip`]).
 pub struct SpriteStore {
     strips: HashMap<(Mood, &'static str), Strip>,
-    /// Untinted copies of the same strips; `set_skin` recolors from
-    /// these so switching skins is repeatable (no drift).
+    /// Untinted copies of the compact strips; `set_skin` recolors
+    /// from these so switching skins is repeatable (no drift).
     base: HashMap<(Mood, &'static str), Strip>,
+    full: HashMap<Mood, LazyStrip>,
     skin: Skin,
 }
 
@@ -476,6 +539,16 @@ impl Skin {
     /// Hue rotation applied to blue body pixels (degrees). The classic
     /// body hues cluster around 229°; the targets are each skin's
     /// `main` color hue (meadow 158°, sunset 0°, dusk 251°).
+    /// Stable index for per-skin lazy cells.
+    fn index(self) -> usize {
+        match self {
+            Skin::Classic => 0,
+            Skin::Meadow => 1,
+            Skin::Sunset => 2,
+            Skin::Dusk => 3,
+        }
+    }
+
     fn hue_delta(self) -> f32 {
         match self {
             Skin::Classic => 0.0,
@@ -535,7 +608,7 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
 /// hue-rotated by `delta`; everything else (belly, tongue, eye ink,
 /// highlights) passes through untouched.
 fn tint_frame(frame: &mut [u8], delta: f32) {
-    for pixel in frame.chunks_exact_mut(4) {
+    for pixel in frame.as_chunks_mut::<4>().0 {
         if pixel[3] == 0 {
             continue;
         }
@@ -574,9 +647,42 @@ struct Manifest {
     moods: HashMap<String, HashMap<String, ManifestEntry>>,
 }
 
+/// Decodes one strip's `{mood}-{variant}-{NN}.png` frames from `dir`.
+fn decode_strip(
+    dir: &Path,
+    mood_name: &str,
+    variant: &str,
+    frame_count: u32,
+    duration_ms: u64,
+    looping: bool,
+) -> Result<Strip, String> {
+    let mut frames = Vec::with_capacity(frame_count as usize);
+    let (mut width, mut height) = (0u32, 0u32);
+    for index in 0..frame_count {
+        let path = dir.join(format!("{mood_name}-{variant}-{index:02}.png"));
+        let decoded = image::open(&path)
+            .map_err(|e| format!("decode {}: {e}", path.display()))?
+            .to_rgba8();
+        width = decoded.width();
+        height = decoded.height();
+        frames.push(decoded.into_raw());
+    }
+    if frames.is_empty() {
+        return Err(format!("no frames for {mood_name}-{variant}"));
+    }
+    Ok(Strip {
+        width,
+        height,
+        frames,
+        duration_ms,
+        looping,
+    })
+}
+
 impl SpriteStore {
-    /// Loads every strip described by `manifest.json` in `dir`.
-    /// Files are named `{mood}-{variant}-{NN}.png`.
+    /// Loads the strips described by `manifest.json` in `dir`.
+    /// Files are named `{mood}-{variant}-{NN}.png`. Compact strips
+    /// decode now; full strips decode lazily on first use.
     pub fn load(dir: &Path) -> Result<Self, String> {
         let manifest_path = dir.join("manifest.json");
         let manifest: Manifest = serde_json::from_str(
@@ -585,42 +691,43 @@ impl SpriteStore {
         )
         .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
         let mut strips = HashMap::new();
+        let mut full = HashMap::new();
         for (mood_name, variants) in &manifest.moods {
             let mood = Mood::parse(mood_name);
             for (variant, entry) in variants {
-                let variant_key: &'static str = match variant.as_str() {
-                    "full" => "full",
-                    "compact" => "compact",
+                match variant.as_str() {
+                    "compact" => {
+                        let strip = decode_strip(
+                            dir,
+                            mood_name,
+                            variant,
+                            entry.frames,
+                            entry.duration_ms,
+                            entry.loops,
+                        )?;
+                        strips.insert((mood, "compact"), strip);
+                    }
+                    "full" => {
+                        full.insert(
+                            mood,
+                            LazyStrip {
+                                dir: dir.to_path_buf(),
+                                mood_name: mood_name.clone(),
+                                frame_count: entry.frames,
+                                duration_ms: entry.duration_ms,
+                                looping: entry.loops,
+                                cells: std::array::from_fn(|_| OnceLock::new()),
+                            },
+                        );
+                    }
                     _ => continue,
-                };
-                let mut frames = Vec::with_capacity(entry.frames as usize);
-                let (mut width, mut height) = (0u32, 0u32);
-                for index in 0..entry.frames {
-                    let path = dir.join(format!("{mood_name}-{variant}-{index:02}.png"));
-                    let decoded = image::open(&path)
-                        .map_err(|e| format!("decode {}: {e}", path.display()))?
-                        .to_rgba8();
-                    width = decoded.width();
-                    height = decoded.height();
-                    frames.push(decoded.into_raw());
-                }
-                if !frames.is_empty() {
-                    strips.insert(
-                        (mood, variant_key),
-                        Strip {
-                            width,
-                            height,
-                            frames,
-                            duration_ms: entry.duration_ms,
-                            looping: entry.loops,
-                        },
-                    );
                 }
             }
         }
         Ok(Self {
             base: strips.clone(),
             strips,
+            full,
             skin: Skin::Classic,
         })
     }
@@ -630,8 +737,10 @@ impl SpriteStore {
         self.skin
     }
 
-    /// Re-tints every strip to `skin`. Frames are recolored from the
-    /// untouched base copies, so repeated switches are stable.
+    /// Re-tints the compact strips to `skin`. Frames are recolored
+    /// from the untouched base copies, so repeated switches are
+    /// stable. Full strips need no work here: each skin's lazy cell
+    /// decodes already tinted on first use.
     pub fn set_skin(&mut self, skin: Skin) {
         if skin == self.skin {
             return;
@@ -651,10 +760,11 @@ impl SpriteStore {
     }
 
     fn strip(&self, mood: Mood, variant: &str) -> Option<&Strip> {
-        self.strips.get(&(mood, match variant {
-            "full" => "full",
-            _ => "compact",
-        }))
+        match variant {
+            // First full-variant access decodes (and tints) the strip.
+            "full" => self.full.get(&mood)?.strip(self.skin),
+            _ => self.strips.get(&(mood, "compact")),
+        }
     }
 
     /// The frame for `mood`/`variant` at `elapsed_ms` of the animation
@@ -667,21 +777,50 @@ impl SpriteStore {
     }
 
     /// Whether the mood has more than one frame in this variant.
+    /// Answered from manifest metadata for `full`, without decoding it.
     pub fn is_animated(&self, mood: Mood, variant: &str) -> bool {
-        self.strip(mood, variant).is_some_and(|s| s.frames.len() > 1)
+        match variant {
+            "full" => self.full.get(&mood).is_some_and(|s| s.frame_count > 1),
+            _ => self
+                .strips
+                .get(&(mood, "compact"))
+                .is_some_and(|s| s.frames.len() > 1),
+        }
     }
 
     /// Milliseconds until the next frame change across the given
     /// variants, for redraw scheduling. Returns `u64::MAX` when no
-    /// visible variant animates.
+    /// visible variant animates. Timing for `full` comes from
+    /// manifest metadata, so scheduling never forces a decode.
     pub fn ms_to_next_frame(&self, mood: Mood, variants: &[&str], elapsed_ms: u64) -> u64 {
         variants
             .iter()
-            .filter_map(|v| self.strip(mood, v))
-            .filter(|s| s.frames.len() > 1)
-            .map(|s| s.ms_to_next_frame(elapsed_ms))
+            .filter_map(|v| match *v {
+                "full" => self.full.get(&mood).and_then(|s| {
+                    (s.frame_count > 1).then(|| {
+                        ms_to_next_frame(
+                            s.frame_count as usize,
+                            s.duration_ms,
+                            s.looping,
+                            elapsed_ms,
+                        )
+                    })
+                }),
+                _ => self
+                    .strips
+                    .get(&(mood, "compact"))
+                    .and_then(|s| (s.frames.len() > 1).then(|| s.ms_to_next_frame(elapsed_ms))),
+            })
             .min()
             .unwrap_or(u64::MAX)
+    }
+
+    /// Whether `mood`'s full strip has been decoded for `skin` yet.
+    #[cfg(test)]
+    fn full_decoded(&self, mood: Mood, skin: Skin) -> bool {
+        self.full
+            .get(&mood)
+            .is_some_and(|s| s.cells[skin.index()].get().is_some())
     }
 }
 
@@ -802,7 +941,11 @@ mod tests {
         moods.trigger(AppEvent::TaskCompleted);
         assert_eq!(moods.mood(), Mood::Success, "temporary outranks media");
         moods.tick(1800);
-        assert_eq!(moods.mood(), Mood::Dance, "expired reaction returns to media");
+        assert_eq!(
+            moods.mood(),
+            Mood::Dance,
+            "expired reaction returns to media"
+        );
         moods.trigger(AppEvent::MediaPause);
         assert_eq!(moods.mood(), Mood::Lazy);
     }
@@ -903,6 +1046,7 @@ mod tests {
         let store = SpriteStore {
             base: strips.clone(),
             strips,
+            full: HashMap::new(),
             skin: Skin::Classic,
         };
         let (frame, _, _) = store.frame(Mood::Lazy, "compact", 0).unwrap();
@@ -936,7 +1080,10 @@ mod tests {
         assert_eq!(strip.ms_to_next_frame(60_000), u64::MAX);
 
         // Looping strips never stop owing frames.
-        let looping = Strip { looping: true, ..strip };
+        let looping = Strip {
+            looping: true,
+            ..strip
+        };
         assert!(looping.ms_to_next_frame(60_000) != u64::MAX);
     }
 
@@ -955,12 +1102,65 @@ mod tests {
         let store = SpriteStore {
             base: strips.clone(),
             strips,
+            full: HashMap::new(),
             skin: Skin::Classic,
         };
         assert_eq!(index_for(&store, Mood::Surprised, "compact", 100), 0);
         assert_eq!(index_for(&store, Mood::Surprised, "compact", 470), 3);
         // After the one-shot completes, hold the last frame.
         assert_eq!(index_for(&store, Mood::Surprised, "compact", 10_000), 3);
+    }
+
+    #[test]
+    fn full_variant_decodes_lazily_per_skin() {
+        // Build a tiny mascot dir: 2 compact + 2 full frames of lazy.
+        let dir =
+            std::env::temp_dir().join(format!("lekuvo-mascot-lazy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"moods":{"lazy":{
+                "compact":{"frames":2,"duration_ms":1000,"loop":true},
+                "full":{"frames":2,"duration_ms":1000,"loop":true}}}}"#,
+        )
+        .unwrap();
+        // Blue body pixel so skin tinting is observable.
+        let px = image::Rgba([30u8, 80, 220, 255]);
+        for variant in ["compact", "full"] {
+            for i in 0..2 {
+                image::RgbaImage::from_pixel(4, 4, px)
+                    .save(dir.join(format!("lazy-{variant}-{i:02}.png")))
+                    .unwrap();
+            }
+        }
+
+        let mut store = SpriteStore::load(&dir).unwrap();
+        // Scheduling/animation queries must not force a full decode.
+        assert!(store.is_animated(Mood::Lazy, "full"));
+        assert!(store.ms_to_next_frame(Mood::Lazy, &["full"], 0) <= 500);
+        assert!(
+            !store.full_decoded(Mood::Lazy, Skin::Classic),
+            "full strip must not decode at load or for scheduling"
+        );
+        // Compact is eager and works immediately.
+        assert!(store.frame(Mood::Lazy, "compact", 0).is_some());
+        assert!(!store.full_decoded(Mood::Lazy, Skin::Classic));
+
+        // First full access decodes the classic cell.
+        let (rgba, w, h) = store.frame(Mood::Lazy, "full", 0).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(&rgba[0..4], &[30, 80, 220, 255], "classic = untinted");
+        assert!(store.full_decoded(Mood::Lazy, Skin::Classic));
+        assert!(!store.full_decoded(Mood::Lazy, Skin::Meadow));
+
+        // A skin switch decodes+tints its own cell on demand.
+        store.set_skin(Skin::Meadow);
+        let (rgba, _, _) = store.frame(Mood::Lazy, "full", 0).unwrap();
+        assert_ne!(&rgba[0..4], &[30, 80, 220, 255], "meadow tints full");
+        assert!(store.full_decoded(Mood::Lazy, Skin::Meadow));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1001,12 +1201,7 @@ mod tests {
         // undiluted, opacity diluted by area, exactly like a
         // high-quality downscaler.
         let mut dst2 = [0u8, 0, 0, 0];
-        let sprite2: Vec<u8> = [
-            [0, 0, 0, 0],
-            [255, 255, 255, 255],
-            [0, 0, 0, 0],
-        ]
-        .concat();
+        let sprite2: Vec<u8> = [[0, 0, 0, 0], [255, 255, 255, 255], [0, 0, 0, 0]].concat();
         composite(&mut dst2, 1, (0, 0, 1, 1), &sprite2, 3, 1);
         assert_eq!(&dst2[0..4], &[255, 255, 255, 85]);
     }

@@ -115,4 +115,9 @@ with open(os.path.join(out, "manifest.json"), "w") as handle:
 print("manifest.json written successfully")
 PYEOF
 
+# The atlases are bake intermediates only: the runtime loads the sliced
+# per-frame PNGs via manifest.json, never atlas-*.png. Remove them so
+# they are not committed (also covered by .gitignore).
+rm -f "$OUT/atlas-full.png" "$OUT/atlas-compact.png"
+
 echo "baked into $OUT"

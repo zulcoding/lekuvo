@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt / clippy / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # X11 headers for the overlay host (x11rb) and DBus for MPRIS (zbus),
+      # matching the README prerequisites.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxext-dev libdbus-1-dev pkg-config
+
+      # rust-toolchain.toml pins the channel + rustfmt/clippy components;
+      # rustup honours it automatically on first cargo invocation.
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        run: rustup show
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # NOTE: velqu-view is a git dependency (pinned by rev in Cargo.toml,
+      # resolved in Cargo.lock); cargo fetches it from GitHub during build.
+      # Non-blocking for now: the tree predates rustfmt adoption
+      # (cargo fmt --check reports diffs across lekuvo-app/host/media).
+      # Land one dedicated formatting commit, then remove
+      # continue-on-error to make this a hard gate.
+      - name: Format check
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      # One lint allowed for now: clippy::chunks_exact_to_as_chunks has
+      # 3 pre-existing sites in lekuvo-host (verified locally; clippy
+      # lints workspace dependencies, so excluding the package does
+      # not help). Drop the -A once those are fixed.
+      - name: Clippy (deny warnings)
+        run: >
+          cargo clippy --workspace --all-targets --
+          -D warnings -A clippy::chunks_exact_to_as_chunks
+
+      - name: Test
+        run: cargo test --workspace

@@ -447,8 +447,10 @@ fn rasterize(
             // Barycentric weights as linear functions: w = a*fx + b*fy + c
             let wa = ((y1 - y2) * inv_area, (x2 - x1) * inv_area);
             let wb = ((y2 - y0) * inv_area, (x0 - x2) * inv_area);
-            let min_y = y0.min(y1).min(y2).floor().max(clip.top()).max(0.0) as i32;
-            let max_y = y0.max(y1).max(y2).ceil().min(clip.bottom()).min(STAGE_H as f32) as i32;
+            // Rows whose center lies in [clip.top, clip.bottom).
+            let min_y = y0.min(y1).min(y2).floor().max((clip.top() - 0.5).ceil()).max(0.0) as i32;
+            let max_y = y0.max(y1).max(y2).ceil().min((clip.bottom() - 0.5).ceil())
+                .min(STAGE_H as f32) as i32;
             let solid = v[0].color == v[1].color && v[1].color == v[2].color
                 && v.iter().all(|vert| vert.uv.x == 0.0 && vert.uv.y == 0.0);
             for py in min_y..max_y {
@@ -465,8 +467,18 @@ fn rasterize(
                 if xs[0] > xs[1] {
                     continue;
                 }
-                let min_x = xs[0].floor().max(clip.left()).max(0.0) as i32;
-                let max_x = xs[1].ceil().min(clip.right()).min(STAGE_W as f32) as i32;
+                // Half-open pixel-center coverage, identical for the
+                // solid and interpolated paths: a pixel is covered
+                // iff its center lies in [xs[0], xs[1]) on this row
+                // (row selection above is likewise [top, bottom) at
+                // the center). A center exactly on a shared diagonal
+                // is the right edge of one triangle (excluded) and
+                // the left edge of its neighbour (included), so
+                // translucent quads blend once, never twice (Dot
+                // PR#3 seam finding).
+                let min_x = ((xs[0] - 0.5).ceil().max((clip.left() - 0.5).ceil()).max(0.0)) as i32;
+                let max_x = ((xs[1] - 0.5).ceil().min((clip.right() - 0.5).ceil()))
+                    .min(STAGE_W as f32) as i32;
                 let row = (py as u32 * STAGE_W) as usize * 4;
                 if solid {
                     let c = v[0].color;
@@ -482,7 +494,7 @@ fn rasterize(
                     let w0 = wa.0 * (fx - x0) + wa.1 * (fy - y0) + 1.0;
                     let w1 = wb.0 * (fx - x1) + wb.1 * (fy - y1) + 1.0;
                     let w2 = 1.0 - w0 - w1;
-                    if w0 < -0.01 || w1 < -0.01 || w2 < -0.01 {
+                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                         continue;
                     }
                     let mut col = [0f32; 4];
@@ -600,6 +612,43 @@ mod tests {
         // Negative origin clips instead of panicking/wrapping.
         blit_rgba_1to1(&mut dst, 4, -1, -1, &art, 2, 2);
         assert_eq!(at(&dst, 0, 0), vec![0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn translucent_quad_shared_diagonal_blends_once() {
+        // Dot PR#3: two triangles sharing a diagonal through pixel
+        // centers must not double-blend the seam. Quad corners on
+        // pixel centers (10.5..30.5) put the diagonal exactly
+        // through centers; interior alpha must be uniform in both
+        // the solid and interpolated (gradient) paths.
+        use egui::epaint::{Mesh, Primitive, Vertex};
+        for gradient in [false, true] {
+            let c = |r: u8| Color32::from_rgba_unmultiplied(r, 255, 255, 128);
+            let verts = [
+                (10.5, 10.5, c(255)),
+                (30.5, 10.5, c(if gradient { 0 } else { 255 })),
+                (30.5, 30.5, c(255)),
+                (10.5, 30.5, c(if gradient { 0 } else { 255 })),
+            ];
+            let mut mesh = Mesh::default();
+            mesh.vertices = verts
+                .iter()
+                .map(|&(x, y, color)| Vertex { pos: Pos2::new(x, y), uv: Pos2::ZERO, color })
+                .collect();
+            mesh.indices = vec![0, 1, 2, 0, 2, 3];
+            let prims = vec![egui::ClippedPrimitive {
+                clip_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 100.0)),
+                primitive: Primitive::Mesh(mesh),
+            }];
+            let mut rgba = vec![0u8; (STAGE_W * STAGE_H * 4) as usize];
+            rasterize(&prims, &[], 0, 0, &mut rgba);
+            for py in 12..29u32 {
+                for px in 12..29u32 {
+                    let a = rgba[((py * STAGE_W + px) * 4 + 3) as usize];
+                    assert_eq!(a, 128, "gradient={gradient} seam/double-blend at {px},{py}");
+                }
+            }
+        }
     }
 
     #[test]

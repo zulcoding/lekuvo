@@ -2,7 +2,7 @@
 
 use std::os::unix::io::{AsRawFd, RawFd};
 
-use crate::{Geometry, HostConfig, HostError, HostEvent, OverlayHost, Rect};
+use crate::{Geometry, HostConfig, HostError, HostEvent, Modifiers, OverlayHost, Rect};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyOrIdError;
 use x11rb::protocol::shape::ConnectionExt as _;
@@ -176,7 +176,9 @@ impl NotchWindow {
                         | EventMask::ENTER_WINDOW
                         | EventMask::LEAVE_WINDOW
                         | EventMask::VISIBILITY_CHANGE
-                        | EventMask::FOCUS_CHANGE,
+                        | EventMask::FOCUS_CHANGE
+                        | EventMask::KEY_PRESS
+                        | EventMask::KEY_RELEASE,
                 ),
         )?
         .check()?;
@@ -536,7 +538,7 @@ impl NotchWindow {
                 eprintln!("lekuvo-host: raw event {event:?}");
             }
             let destroyed = matches!(&event, Event::DestroyNotify(e) if e.window == self.wid);
-            drained.extend(translate(event, self.wid));
+            drained.extend(translate(&self.conn, event, self.wid));
             if destroyed {
                 return Ok(drained);
             }
@@ -556,7 +558,7 @@ impl NotchWindow {
             if ready > 0 {
                 while let Some(event) = self.conn.poll_for_event()? {
                     let destroyed = matches!(&event, Event::DestroyNotify(e) if e.window == self.wid);
-                    drained.extend(translate(event, self.wid));
+                    drained.extend(translate(&self.conn, event, self.wid));
                     if destroyed {
                         break;
                     }
@@ -567,7 +569,41 @@ impl NotchWindow {
     }
 }
 
-fn translate(event: Event, own_wid: u32) -> Vec<HostEvent> {
+/// X11 state bits -> Modifiers (Shift/Control/Mod1=Alt/Mod4=Super).
+fn modifiers(state: u16) -> Modifiers {
+    Modifiers {
+        shift: state & 0x0001 != 0,
+        ctrl: state & 0x0004 != 0,
+        alt: state & 0x0008 != 0,
+        super_key: state & 0x0040 != 0,
+    }
+}
+
+/// Printable keysym -> UTF-8 text. Latin-1 keysyms map 1:1 to
+/// Unicode; special keysyms (0xff00+) and function keys are None.
+/// No dead-key/IME composition (documented contract limit).
+fn keysym_text(keysym: u32) -> Option<String> {
+    match keysym {
+        0x20..=0x7e | 0xa0..=0xff => char::from_u32(keysym).map(|c| c.to_string()),
+        _ => None,
+    }
+}
+
+/// Keycode -> keysym via server mapping, shift selects index 1.
+/// One round trip per key event (human typing rate; cache is a
+/// phase-2 optimization if profiling ever shows it).
+fn lookup_keysym(conn: &RustConnection, keycode: u8, shift: bool) -> u32 {
+    let Ok(cookie) = conn.get_keyboard_mapping(keycode, 1) else { return 0 };
+    let Ok(reply) = cookie.reply() else { return 0 };
+    let per = reply.keysyms_per_keycode as usize;
+    if per == 0 {
+        return 0;
+    }
+    let idx = if shift && per > 1 { 1 } else { 0 };
+    reply.keysyms.get(idx).copied().unwrap_or(0)
+}
+
+fn translate(conn: &RustConnection, event: Event, own_wid: u32) -> Vec<HostEvent> {
     match event {
         Event::MotionNotify(e) => vec![HostEvent::Motion {
             x: e.event_x as f32,
@@ -626,6 +662,24 @@ fn translate(event: Event, own_wid: u32) -> Vec<HostEvent> {
         }
         Event::MapNotify(e) if e.window != own_wid => vec![HostEvent::StackingChanged],
         Event::PropertyNotify(_) => vec![HostEvent::StackingChanged],
+        Event::KeyPress(e) => {
+            let mods = modifiers(e.state.bits());
+            let keysym = lookup_keysym(conn, e.detail, mods.shift);
+            vec![HostEvent::KeyPress {
+                keycode: e.detail,
+                keysym,
+                text: if mods.ctrl || mods.alt { None } else { keysym_text(keysym) },
+                modifiers: mods,
+            }]
+        }
+        Event::KeyRelease(e) => {
+            let mods = modifiers(e.state.bits());
+            vec![HostEvent::KeyRelease {
+                keycode: e.detail,
+                keysym: lookup_keysym(conn, e.detail, mods.shift),
+                modifiers: mods,
+            }]
+        }
         Event::FocusIn(_) => vec![HostEvent::FocusChanged(true)],
         Event::FocusOut(_) => vec![HostEvent::FocusChanged(false)],
         _ => Vec::new(),
@@ -824,5 +878,40 @@ impl OverlayHost for NotchWindow {
     fn wake_fd(&self) -> Option<RawFd> {
         Some(self.conn.stream().as_raw_fd())
     }
+    fn set_keyboard_focus(&mut self, focus: bool) -> Result<(), HostError> {
+        if focus {
+            self.conn.set_input_focus(
+                x11rb::protocol::xproto::InputFocus::PARENT,
+                self.wid,
+                x11rb::CURRENT_TIME,
+            )?;
+            self.conn.flush()?;
+        }
+        // Release: no explicit unfocus; focus returns to the WM's
+        // choice when another window is activated. Honest stub.
+        Ok(())
+    }
 }
 
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn keysym_text_printable_only() {
+        assert_eq!(keysym_text(0x61).as_deref(), Some("a"));
+        assert_eq!(keysym_text(0x41).as_deref(), Some("A"));
+        assert_eq!(keysym_text(0x20).as_deref(), Some(" "));
+        assert_eq!(keysym_text(0xff0d), None, "Return is special");
+        assert_eq!(keysym_text(0xff08), None, "BackSpace is special");
+        assert_eq!(keysym_text(0), None);
+    }
+
+    #[test]
+    fn modifier_bits_decode() {
+        let m = modifiers(0x0001 | 0x0004 | 0x0040);
+        assert!(m.shift && m.ctrl && m.super_key && !m.alt);
+        assert_eq!(modifiers(0), Modifiers::default());
+    }
+}

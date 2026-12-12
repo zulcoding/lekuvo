@@ -71,6 +71,9 @@ pub struct Shell {
     pending_impulse: Option<MascotImpulse>,
     pub mascot_transform: MascotTransform,
     pub clock: String,
+    dirty: bool,
+    egui_wants_repaint: bool,
+    rendered_clock: String,
     font_tex: Vec<u8>,
     font_w: usize,
     font_h: usize,
@@ -92,6 +95,9 @@ impl Shell {
             pending_impulse: None,
             mascot_transform: MascotTransform::IDENTITY,
             clock: "12:00".to_owned(),
+            dirty: true,
+            egui_wants_repaint: false,
+            rendered_clock: String::new(),
             font_tex: Vec::new(),
             font_w: 0,
             font_h: 0,
@@ -100,6 +106,7 @@ impl Shell {
 
     pub fn set_expanded(&mut self, expanded: bool) {
         if expanded != self.expanded {
+            self.dirty = true;
             self.expanded = expanded;
             self.morph.set_target(if expanded { 1.0 } else { 0.0 }, expanded);
             self.pending_impulse = Some(if expanded {
@@ -112,6 +119,38 @@ impl Shell {
 
     pub fn animating(&self) -> bool {
         !self.morph.settled()
+    }
+
+    /// Marks the shell dirty (state change outside egui: clock tick,
+    /// mascot frame advance, media update...). The live loop calls
+    /// this instead of rendering unconditionally.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Idle freeze (Gemini fix 2): a frame is needed only when
+    /// something can change pixels — explicit dirty, morph spring
+    /// or mascot motion active, pending impulse, clock text changed
+    /// since last render, or egui itself requested repaint
+    /// (`repaint_delay == 0` in the last `FullOutput`).
+    pub fn needs_frame(&self) -> bool {
+        self.dirty
+            || self.animating()
+            || self.motion.is_active()
+            || self.pending_impulse.is_some()
+            || self.egui_wants_repaint
+            || self.clock != self.rendered_clock
+    }
+
+    /// Renders only when [`Shell::needs_frame`]; returns whether a
+    /// frame was produced. When it returns false the caller skips
+    /// raster, mascot blit and `present_rgba` entirely (~0 CPU).
+    pub fn render_if_needed(&mut self, dt: f32, rgba: &mut [u8]) -> bool {
+        if !self.needs_frame() {
+            return false;
+        }
+        self.render(dt, rgba);
+        true
     }
 
     /// Current card rect (centered top of stage).
@@ -219,8 +258,14 @@ impl Shell {
                 }
             }
         }
+        self.egui_wants_repaint = out
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay == std::time::Duration::ZERO);
         let prims = self.ctx.tessellate(out.shapes, 1.0);
         rasterize(&prims, &self.font_tex, self.font_w, self.font_h, rgba);
+        self.dirty = false;
+        self.rendered_clock = clock;
     }
 }
 
@@ -448,6 +493,30 @@ mod tests {
         assert_eq!(dst, [10, 20, 30, 255]);
         blend_over(&mut dst, [200.0, 200.0, 200.0, 0.0]);
         assert_eq!(dst, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn idle_freeze_skips_frames_until_dirty() {
+        let mut shell = Shell::new();
+        let mut rgba = vec![0u8; (STAGE_W * STAGE_H * 4) as usize];
+        shell.set_expanded(true);
+        for _ in 0..180 {
+            shell.render_if_needed(1.0 / 60.0, &mut rgba);
+        }
+        assert!(!shell.needs_frame(), "settled shell must freeze");
+        let snapshot = rgba.clone();
+        assert!(!shell.render_if_needed(1.0 / 60.0, &mut rgba));
+        assert_eq!(rgba, snapshot, "skipped frame must not touch buffer");
+        // Clock change wakes it; then it freezes again.
+        shell.clock = "12:01".to_owned();
+        assert!(shell.render_if_needed(1.0 / 60.0, &mut rgba));
+        for _ in 0..10 {
+            shell.render_if_needed(1.0 / 60.0, &mut rgba);
+        }
+        assert!(!shell.needs_frame());
+        // Explicit dirty (mascot frame / media) wakes it.
+        shell.mark_dirty();
+        assert!(shell.render_if_needed(1.0 / 60.0, &mut rgba));
     }
 
     #[test]

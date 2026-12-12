@@ -41,8 +41,10 @@ fn main() {
         let mut cpu = Vec::new();
         for frame in 0..60u64 {
             let c0 = cpu_ms();
-            shell.render(dt, &mut rgba);
-            if let Some(store) = &sprites
+            // Idle freeze: settled shell skips raster+blit (~0 CPU).
+            let rendered = shell.render_if_needed(dt, &mut rgba);
+            if rendered
+                && let Some(store) = &sprites
                 && let Some((sprite, sw, sh)) = store.frame(Mood::Lazy, "compact", frame * 16)
                 {
                     let rect = shell

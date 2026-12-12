@@ -28,8 +28,8 @@ pub(crate) fn card_settled_open(facts: &velqu_view::LayoutFacts) -> bool {
 /// covers most of the window the sub-rect is not worth its branching.
 pub(crate) fn damage_rect_union(
     damage: Option<(u16, u16, u16, u16)>,
-    sprite_rects: &[Rectangle],
-    previous_sprite_rects: &[Rectangle],
+    sprite_rects: &[Rect],
+    previous_sprite_rects: &[Rect],
 ) -> Option<(i16, i16, u16, u16)> {
     let (x, y, w, h) = damage?;
     // Bounding union in i32 (mixed i16/u16 rect fields, window-clamped).

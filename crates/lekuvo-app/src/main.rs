@@ -41,7 +41,7 @@ pub(crate) use ui::*;
 #[allow(unused_imports)]
 pub(crate) use collectors::CollectorCmd;
 #[allow(unused_imports)]
-pub(crate) use lekuvo_host::{Geometry, HostConfig, HostEvent, NotchWindow, Rectangle};
+pub(crate) use lekuvo_host::{Geometry, HostConfig, HostEvent, NotchWindow, OverlayHost, Rect};
 #[allow(unused_imports)]
 pub(crate) use lekuvo_mascot::{MoodController, SpriteStore, composite};
 

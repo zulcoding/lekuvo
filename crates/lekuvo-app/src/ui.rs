@@ -381,12 +381,12 @@ pub(crate) fn wake(view: &mut VelquView, last_activity: &mut Instant, now: Insta
 /// (layout orientation: top/bottom-flush pill styling) is re-derived
 /// from where the bar landed.
 pub(crate) fn finish_drag(
-    win: &mut NotchWindow,
+    win: &mut dyn OverlayHost,
     view: &mut VelquView,
     settings: &mut Settings,
     window_at: (i16, i16),
 ) {
-    let zone = zone_of(window_at.0, window_at.1, win.workarea());
+    let zone = zone_of(window_at.0, window_at.1, win.screen_geometry());
     let _ = view.write_state("zone", ReactiveValue::String(zone.clone()));
     settings.island_pos = None;
     settings.island_x = Some(i32::from(window_at.0));
@@ -409,17 +409,17 @@ pub(crate) fn finish_drag(
 /// shows him dangling below it), while a collapsed card leaves them laid
 /// out below the pill entirely (the renderer neither clips overflow nor
 /// the pill's last-known rect via the always-laid-out pill row).
-pub(crate) fn input_rects(view: &mut VelquView, viewport: Viewport, mode: InputMode) -> Vec<Rectangle> {
+pub(crate) fn input_rects(view: &mut VelquView, viewport: Viewport, mode: InputMode) -> Vec<Rect> {
     let Ok(facts) = view.layout_facts(viewport) else {
         return Vec::new();
     };
     let pad = INPUT_PAD;
-    let fact_rect = |fixture: &str| -> Option<Rectangle> {
+    let fact_rect = |fixture: &str| -> Option<Rect> {
         facts
             .nodes
             .iter()
             .find(|fact| fact.fixture_id == fixture)
-            .map(|fact| Rectangle {
+            .map(|fact| Rect {
                 x: fact.x as i16 - pad,
                 y: fact.y as i16 - pad,
                 width: fact.width as u16 + (pad as u16) * 2,
@@ -461,7 +461,7 @@ pub(crate) fn input_rects(view: &mut VelquView, viewport: Viewport, mode: InputM
 
 /// Whether the window-relative point sits inside `rect` grown by
 /// `pad` on every side.
-pub(crate) fn rect_contains(rect: Rectangle, x: f32, y: f32, pad: f32) -> bool {
+pub(crate) fn rect_contains(rect: Rect, x: f32, y: f32, pad: f32) -> bool {
     let (rx, ry, rw, rh) = (
         rect.x as f32,
         rect.y as f32,

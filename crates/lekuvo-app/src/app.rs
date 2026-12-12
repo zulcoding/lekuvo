@@ -83,16 +83,18 @@ pub(crate) fn run() {
     moods.trigger(lekuvo_mascot::AppEvent::PointerWave);
 
     // --- Window ------------------------------------------------------------
-    let mut win = NotchWindow::create(&HostConfig {
-        width: WIN_W,
-        height: WIN_H,
-        x: 0,
-        y: 0,
-    })
-    .expect("X11 overlay window");
-    let workarea = win.workarea();
+    let mut win: Box<dyn OverlayHost> = Box::new(
+        NotchWindow::create(&HostConfig {
+            width: WIN_W,
+            height: WIN_H,
+            x: 0,
+            y: 0,
+        })
+        .expect("X11 overlay window"),
+    );
+    let workarea = win.screen_geometry();
     let ((start_x, start_y), startup_zone) = restore_position(&settings, workarea);
-    win.move_window(start_x, start_y).expect("place window");
+    win.set_bounds(Rect { x: start_x, y: start_y, width: WIN_W, height: WIN_H }).expect("place window");
 
     // Initial host-owned state: clock, zone alignment, media placeholder.
     let _ = view.write_state("clock", ReactiveValue::String(local_hhmm()));
@@ -142,8 +144,8 @@ pub(crate) fn run() {
     // `pinned` (pill click) overrides the leave-collapse.
     let mut pinned = false;
     let mut hover_deadline: Option<Instant> = None;
-    let mut pill_rect: Option<Rectangle> = None;
-    let mut overlay_rects: Vec<Rectangle> = Vec::new();
+    let mut pill_rect: Option<Rect> = None;
+    let mut overlay_rects: Vec<Rect> = Vec::new();
     let mut drift_seen_at: Option<Instant> = None;
     let mut last_activity = Instant::now();
     let mut last_above = Instant::now() - ABOVE_TICK;
@@ -192,7 +194,7 @@ pub(crate) fn run() {
     // each present unions them in — both frames' rects, since the sprite
     // can move or disappear). An Expose invalidates the screen's copy and
     // forces one full present.
-    let mut last_sprite_rects: Vec<Rectangle> = Vec::new();
+    let mut last_sprite_rects: Vec<Rect> = Vec::new();
     let mut full_present_needed = true;
     write_focus(&mut view, &focus);
     write_calendar(&mut view, cal_offset);
@@ -261,7 +263,7 @@ pub(crate) fn run() {
                         // lag the window's own configure requests.
                         let nx = wx + (rx - axr) as i16;
                         let ny = wy + (ry - ayr) as i16;
-                        let _ = win.move_window(nx, ny);
+                        let _ = win.set_bounds(Rect { x: nx, y: ny, width: WIN_W, height: WIN_H });
                         perf.moves += 1;
                         window_at = (nx, ny);
                     } else {
@@ -343,7 +345,7 @@ pub(crate) fn run() {
                         // position is already adopted in `window_at` by
                         // the drag motions, so the echo ConfigureNotify
                         // matches and the drift guard stays quiet.
-                        finish_drag(&mut win, &mut view, &mut settings, window_at);
+                        finish_drag(&mut *win, &mut view, &mut settings, window_at);
                     } else if press_anchor.is_some() {
                         // A grip click that never crossed the drag
                         // threshold: synthesize the pair so the pill's
@@ -382,13 +384,14 @@ pub(crate) fn run() {
                                     window_at
                                 );
                             }
-                            let _ = win.move_window(window_at.0, window_at.1);
+                            let _ = win.set_bounds(Rect { x: window_at.0, y: window_at.1, width: WIN_W, height: WIN_H });
                         }
                     } else {
                         drift_seen_at = None;
                     }
                     dirty = true;
                 }
+                HostEvent::StackingChanged | HostEvent::FocusChanged(_) => {}
                 HostEvent::Destroyed => running = false,
             }
         }
@@ -704,7 +707,7 @@ pub(crate) fn run() {
         // Keep-above heartbeat (skipped while dragging).
         if !dragging && now.duration_since(last_above) >= ABOVE_TICK {
             last_above = now;
-            let _ = win.reassert_above();
+            let _ = win.set_keep_above(true);
         }
 
         // Reactive events: host actions by element id, then the pump.
@@ -1056,7 +1059,7 @@ pub(crate) fn run() {
                 // the renderer's document damage, so the present unions
                 // them (and the previous frame's, for moved/disappeared
                 // sprites) into the update region.
-                let mut sprite_rects: Vec<Rectangle> = Vec::new();
+                let mut sprite_rects: Vec<Rect> = Vec::new();
                 if let Some(sprites) = sprites.as_ref()
                     && !is_tucked
                     && let Ok(facts) = view.layout_facts(viewport)
@@ -1083,7 +1086,7 @@ pub(crate) fn run() {
                                 sw,
                                 sh,
                             );
-                            sprite_rects.push(Rectangle {
+                            sprite_rects.push(Rect {
                                 x: fact.x as i16,
                                 y: fact.y as i16,
                                 width: fact.width as u16,
@@ -1130,7 +1133,7 @@ pub(crate) fn run() {
                 };
                 last_sprite_rects = sprite_rects;
                 if win
-                    .present_with_damage(&frame_buffer, present_damage)
+                    .present_rgba(&frame_buffer, present_damage)
                     .is_err()
                 {
                     running = false;
@@ -1158,7 +1161,7 @@ pub(crate) fn run() {
             // point-in-rect on Motion; no layout pass per mouse move).
             if let Ok(facts) = view.layout_facts(viewport) {
                 let fact_rect = |fixture: &str| {
-                    facts.nodes.iter().find(|f| f.fixture_id == fixture).map(|f| Rectangle {
+                    facts.nodes.iter().find(|f| f.fixture_id == fixture).map(|f| Rect {
                         x: f.x as i16,
                         y: f.y as i16,
                         width: f.width as u16,

@@ -535,7 +535,7 @@ impl NotchWindow {
             if debug {
                 eprintln!("lekuvo-host: raw event {event:?}");
             }
-            let destroyed = matches!(event, Event::DestroyNotify(_));
+            let destroyed = matches!(&event, Event::DestroyNotify(e) if e.window == self.wid);
             drained.extend(translate(event, self.wid));
             if destroyed {
                 return Ok(drained);
@@ -555,7 +555,7 @@ impl NotchWindow {
             }
             if ready > 0 {
                 while let Some(event) = self.conn.poll_for_event()? {
-                    let destroyed = matches!(event, Event::DestroyNotify(_));
+                    let destroyed = matches!(&event, Event::DestroyNotify(e) if e.window == self.wid);
                     drained.extend(translate(event, self.wid));
                     if destroyed {
                         break;
@@ -611,7 +611,11 @@ fn translate(event: Event, own_wid: u32) -> Vec<HostEvent> {
             width: e.width,
             height: e.height,
         }))],
-        Event::DestroyNotify(_) => vec![HostEvent::Destroyed],
+        // Root SUBSTRUCTURE_NOTIFY also reports OTHER windows being
+        // destroyed; only our own destruction ends the app. A foreign
+        // destroy is just a stacking change (keep-above re-raise).
+        Event::DestroyNotify(e) if e.window == own_wid => vec![HostEvent::Destroyed],
+        Event::DestroyNotify(_) => vec![HostEvent::StackingChanged],
         // C4: stacking signals. Visibility changes on our own window
         // mean something may cover us; configure/map of OTHER
         // top-level windows (root substructure notify) and root
@@ -649,7 +653,30 @@ fn rgba_to_premultiplied_argb(px: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::rgba_to_premultiplied_argb;
+    use super::{rgba_to_premultiplied_argb, translate};
+    use crate::HostEvent;
+    use x11rb::protocol::xproto::DestroyNotifyEvent;
+    use x11rb::protocol::Event;
+
+    fn destroy(window: u32) -> Event {
+        Event::DestroyNotify(DestroyNotifyEvent {
+            response_type: 17,
+            sequence: 0,
+            event: 1,
+            window,
+        })
+    }
+
+    #[test]
+    fn foreign_destroy_is_not_overlay_destroyed() {
+        // Closing an unrelated window must not exit Lekuvo (Dot PR#2 P1).
+        assert_eq!(translate(destroy(999), 42), vec![HostEvent::StackingChanged]);
+    }
+
+    #[test]
+    fn own_destroy_is_destroyed() {
+        assert_eq!(translate(destroy(42), 42), vec![HostEvent::Destroyed]);
+    }
 
     #[test]
     fn transparent_pixel_is_zero() {

@@ -224,10 +224,87 @@ impl Shell {
     }
 }
 
+
+/// sRGB byte -> linear-light value (IEC 61966-2-1 EOTF), LUT.
+fn srgb_to_linear(byte: u8) -> f32 {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0f32; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            let c = i as f32 / 255.0;
+            *v = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        }
+        t
+    })[byte as usize]
+}
+
+/// Linear-light value -> sRGB byte, 4096-entry LUT.
+fn linear_to_srgb(lin: f32) -> u8 {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[u8; 4096]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut t = [0u8; 4096];
+        for (i, v) in t.iter_mut().enumerate() {
+            let c = i as f32 / 4095.0;
+            let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+            *v = (s * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        t
+    });
+    lut[(lin.clamp(0.0, 1.0) * 4095.0).round() as usize]
+}
+
+/// Gamma-correct premultiplied "over" (Gemini phase-1 review fix 1).
+///
+/// Audit finding: the framebuffer is *straight*-alpha sRGB RGBA
+/// (the X11 host premultiplies in `present_rgba`), but the phase-1
+/// rasterizer blended in sRGB-encoded space and wrote premultiplied
+/// values into it — semi-transparent pixels over transparency were
+/// premultiplied twice (too dark) and mid-alpha edges (font atlas
+/// coverage) blended non-linearly (thin/dark text fringes).
+///
+/// `src` is premultiplied sRGB in byte scale (egui `Color32`
+/// convention; font coverage already multiplied in). Blending is
+/// done in linear light: unpremultiply, decode, over, re-encode to
+/// straight sRGB. Known value: 50% white over opaque black is
+/// sRGB 188 (linear 0.5), not 128.
+fn blend_over(dst: &mut [u8], src: [f32; 4]) {
+    let sa = (src[3] / 255.0).clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return;
+    }
+    if sa >= 1.0 {
+        dst[0] = src[0].clamp(0.0, 255.0) as u8;
+        dst[1] = src[1].clamp(0.0, 255.0) as u8;
+        dst[2] = src[2].clamp(0.0, 255.0) as u8;
+        dst[3] = 255;
+        return;
+    }
+    if dst[3] == 0 {
+        // Over transparency: straight color is the unpremultiplied src.
+        for ch in 0..3 {
+            dst[ch] = (src[ch] * 255.0 / src[3]).clamp(0.0, 255.0).round() as u8;
+        }
+        dst[3] = src[3].round().clamp(0.0, 255.0) as u8;
+        return;
+    }
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    for ch in 0..3 {
+        let src_lin = srgb_to_linear((src[ch] * 255.0 / src[3]).clamp(0.0, 255.0).round() as u8) * sa;
+        let dst_lin = srgb_to_linear(dst[ch]) * da;
+        let out_lin = (src_lin + dst_lin * (1.0 - sa)) / out_a;
+        dst[ch] = linear_to_srgb(out_lin);
+    }
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
 /// Software rasterizer for epaint meshes: scanline fill with
 /// incremental barycentric weights, vertex-color interpolation and
-/// font-atlas alpha sampling. Premultiplied-alpha "over" onto
-/// transparent black. Only the union of clip rects is cleared.
+/// font-atlas alpha sampling. Gamma-correct premultiplied "over"
+/// via [`blend_over`] into straight-alpha sRGB. Only the union of
+/// clip rects is cleared.
 fn rasterize(
     prims: &[egui::ClippedPrimitive],
     font_tex: &[u8],
@@ -292,13 +369,10 @@ fn rasterize(
                 let row = (py as u32 * STAGE_W) as usize * 4;
                 if solid {
                     let c = v[0].color;
-                    let sa = c.a() as f32 / 255.0;
+                    let src = [c.r() as f32, c.g() as f32, c.b() as f32, c.a() as f32];
                     for px in min_x..max_x {
                         let idx = row + px as usize * 4;
-                        rgba[idx] = (c.r() as f32 + rgba[idx] as f32 * (1.0 - sa)) as u8;
-                        rgba[idx + 1] = (c.g() as f32 + rgba[idx + 1] as f32 * (1.0 - sa)) as u8;
-                        rgba[idx + 2] = (c.b() as f32 + rgba[idx + 2] as f32 * (1.0 - sa)) as u8;
-                        rgba[idx + 3] = (c.a() as f32 + rgba[idx + 3] as f32 * (1.0 - sa)).min(255.0) as u8;
+                        blend_over(&mut rgba[idx..idx + 4], src);
                     }
                     continue;
                 }
@@ -331,13 +405,7 @@ fn rasterize(
                         col[3] *= a;
                     }
                     let idx = row + px as usize * 4;
-                    let sa = (col[3] / 255.0).clamp(0.0, 1.0);
-                    for ch in 0..3 {
-                        rgba[idx + ch] =
-                            (col[ch].clamp(0.0, 255.0) + rgba[idx + ch] as f32 * (1.0 - sa)) as u8;
-                    }
-                    rgba[idx + 3] =
-                        (col[3] + rgba[idx + 3] as f32 * (1.0 - sa)).clamp(0.0, 255.0) as u8;
+                    blend_over(&mut rgba[idx..idx + 4], col);
                 }
             }
         }
@@ -347,6 +415,40 @@ fn rasterize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blend_over_is_gamma_correct() {
+        // 50% white (premultiplied 128) over opaque black:
+        // linear 0.502 -> sRGB 188, NOT the sRGB-space 128.
+        let mut dst = [0, 0, 0, 255];
+        blend_over(&mut dst, [128.0, 128.0, 128.0, 128.0]);
+        assert_eq!(dst, [188, 188, 188, 255]);
+        // 50% black over opaque white: linear 127/255 -> sRGB 187
+        // (alpha byte 128/255 is slightly over half).
+        let mut dst = [255, 255, 255, 255];
+        blend_over(&mut dst, [0.0, 0.0, 0.0, 128.0]);
+        assert_eq!(dst, [187, 187, 187, 255]);
+        // Font-coverage case: white vertex, coverage 0.5 already
+        // multiplied into premultiplied color, over dark card.
+        let mut dst = [17, 24, 39, 255];
+        blend_over(&mut dst, [127.5, 127.5, 127.5, 127.5]);
+        assert!(dst[0] > 150, "gamma-correct fringe, got {dst:?}");
+    }
+
+    #[test]
+    fn blend_over_transparent_stays_straight_alpha() {
+        // Regression: premultiplied values must not be written into
+        // the straight-alpha framebuffer (host premultiplies again).
+        let mut dst = [0, 0, 0, 0];
+        blend_over(&mut dst, [64.0, 32.0, 16.0, 128.0]);
+        assert_eq!(dst, [128, 64, 32, 128]);
+        // Opaque src replaces; zero-alpha src is a no-op.
+        let mut dst = [1, 2, 3, 4];
+        blend_over(&mut dst, [10.0, 20.0, 30.0, 255.0]);
+        assert_eq!(dst, [10, 20, 30, 255]);
+        blend_over(&mut dst, [200.0, 200.0, 200.0, 0.0]);
+        assert_eq!(dst, [10, 20, 30, 255]);
+    }
 
     #[test]
     fn morph_settles_and_renders() {

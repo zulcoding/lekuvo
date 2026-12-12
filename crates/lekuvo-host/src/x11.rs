@@ -174,7 +174,9 @@ impl NotchWindow {
                         | EventMask::BUTTON_PRESS
                         | EventMask::BUTTON_RELEASE
                         | EventMask::ENTER_WINDOW
-                        | EventMask::LEAVE_WINDOW,
+                        | EventMask::LEAVE_WINDOW
+                        | EventMask::VISIBILITY_CHANGE
+                        | EventMask::FOCUS_CHANGE,
                 ),
         )?
         .check()?;
@@ -198,6 +200,15 @@ impl NotchWindow {
         window.apply_wm_properties();
         window.attach_shm();
         window.conn.map_window(window.wid)?.check()?;
+        // C4 event-driven keep-above: watch the root for stacking
+        // changes (other windows configuring/mapping, client-list
+        // stacking property) instead of polling on a heartbeat.
+        let root = window.root();
+        let _ = window.conn.change_window_attributes(
+            root,
+            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
+        );
         window.conn.flush()?;
         Ok(window)
     }
@@ -525,7 +536,7 @@ impl NotchWindow {
                 eprintln!("lekuvo-host: raw event {event:?}");
             }
             let destroyed = matches!(event, Event::DestroyNotify(_));
-            drained.extend(translate(event));
+            drained.extend(translate(event, self.wid));
             if destroyed {
                 return Ok(drained);
             }
@@ -545,7 +556,7 @@ impl NotchWindow {
             if ready > 0 {
                 while let Some(event) = self.conn.poll_for_event()? {
                     let destroyed = matches!(event, Event::DestroyNotify(_));
-                    drained.extend(translate(event));
+                    drained.extend(translate(event, self.wid));
                     if destroyed {
                         break;
                     }
@@ -556,7 +567,7 @@ impl NotchWindow {
     }
 }
 
-fn translate(event: Event) -> Vec<HostEvent> {
+fn translate(event: Event, own_wid: u32) -> Vec<HostEvent> {
     match event {
         Event::MotionNotify(e) => vec![HostEvent::Motion {
             x: e.event_x as f32,
@@ -594,13 +605,25 @@ fn translate(event: Event) -> Vec<HostEvent> {
         }],
         Event::LeaveNotify(_) => vec![HostEvent::Leave],
         Event::Expose(_) => vec![HostEvent::Expose],
-        Event::ConfigureNotify(e) => vec![HostEvent::Configure(Box::new(Geometry {
+        Event::ConfigureNotify(e) if e.window == own_wid => vec![HostEvent::Configure(Box::new(Geometry {
             x: e.x,
             y: e.y,
             width: e.width,
             height: e.height,
         }))],
         Event::DestroyNotify(_) => vec![HostEvent::Destroyed],
+        // C4: stacking signals. Visibility changes on our own window
+        // mean something may cover us; configure/map of OTHER
+        // top-level windows (root substructure notify) and root
+        // property changes (_NET_CLIENT_LIST_STACKING) likewise.
+        Event::VisibilityNotify(_) => vec![HostEvent::StackingChanged],
+        Event::ConfigureNotify(e) if e.window != own_wid => {
+            vec![HostEvent::StackingChanged]
+        }
+        Event::MapNotify(e) if e.window != own_wid => vec![HostEvent::StackingChanged],
+        Event::PropertyNotify(_) => vec![HostEvent::StackingChanged],
+        Event::FocusIn(_) => vec![HostEvent::FocusChanged(true)],
+        Event::FocusOut(_) => vec![HostEvent::FocusChanged(false)],
         _ => Vec::new(),
     }
 }

@@ -23,8 +23,6 @@ pub(crate) const WIN_H: u16 = 560;
 pub(crate) const CARD_FULL_H: f32 = 392.0;
 /// Input rectangles grow by this much so edges are not hairline targets.
 pub(crate) const INPUT_PAD: i16 = 6;
-/// Keep-above re-assert cadence (the Layzee-proven value).
-pub(crate) const ABOVE_TICK: Duration = Duration::from_secs(2);
 /// Clock refresh cadence.
 pub(crate) const CLOCK_TICK: Duration = Duration::from_secs(1);
 /// Collapse the card after this idle time.

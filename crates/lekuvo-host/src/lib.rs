@@ -176,3 +176,79 @@ pub trait OverlayHost {
     fn wake_fd(&self) -> Option<RawFd>;
 }
 
+
+/// Debounces keep-above re-asserts (C4): the first stacking event
+/// raises immediately; bursts within `window` coalesce into one
+/// trailing raise once the window since the last raise elapses.
+/// Pure logic with injected time so it is unit-testable headless.
+#[derive(Debug)]
+pub struct KeepAboveDebouncer {
+    window: std::time::Duration,
+    last_raise: Option<std::time::Instant>,
+    pending: bool,
+}
+
+impl KeepAboveDebouncer {
+    pub fn new(window: std::time::Duration) -> Self {
+        Self { window, last_raise: None, pending: false }
+    }
+
+    /// Records a stacking event; returns true when the caller should
+    /// raise now.
+    pub fn on_event(&mut self, now: std::time::Instant) -> bool {
+        match self.last_raise {
+            None => {
+                self.last_raise = Some(now);
+                true
+            }
+            Some(last) if now.duration_since(last) >= self.window => {
+                self.last_raise = Some(now);
+                self.pending = false;
+                true
+            }
+            Some(_) => {
+                self.pending = true;
+                false
+            }
+        }
+    }
+
+    /// Returns true once when a coalesced trailing raise is due.
+    pub fn poll_due(&mut self, now: std::time::Instant) -> bool {
+        if self.pending
+            && self
+                .last_raise
+                .is_some_and(|last| now.duration_since(last) >= self.window)
+        {
+            self.pending = false;
+            self.last_raise = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_above_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn ten_events_in_50ms_one_raise_then_trailing() {
+        let mut d = KeepAboveDebouncer::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+        let mut raises = 0;
+        for i in 0..10 {
+            if d.on_event(t0 + Duration::from_millis(i * 5)) {
+                raises += 1;
+            }
+        }
+        assert_eq!(raises, 1);
+        assert!(!d.poll_due(t0 + Duration::from_millis(99)));
+        assert!(d.poll_due(t0 + Duration::from_millis(100)));
+        assert!(!d.poll_due(t0 + Duration::from_millis(200)));
+        // A fresh event after the window raises immediately again.
+        assert!(d.on_event(t0 + Duration::from_millis(250)));
+    }
+}

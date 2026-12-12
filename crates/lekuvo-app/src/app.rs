@@ -148,7 +148,15 @@ pub(crate) fn run() {
     let mut overlay_rects: Vec<Rect> = Vec::new();
     let mut drift_seen_at: Option<Instant> = None;
     let mut last_activity = Instant::now();
-    let mut last_above = Instant::now() - ABOVE_TICK;
+    // C4: event-driven keep-above (StackingChanged, 100ms debounce).
+    // Emergency fallback only when LEKUVO_KEEP_ABOVE_POLL_MS is set.
+    let mut keep_above = lekuvo_host::KeepAboveDebouncer::new(Duration::from_millis(100));
+    let keep_above_poll = std::env::var("LEKUVO_KEEP_ABOVE_POLL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis);
+    let mut last_above_poll = Instant::now();
     let mut last_clock = Instant::now() - CLOCK_TICK;
     // The clock text last pushed into the document (HH:MM flips once a
     // minute; the tick compares against it to skip no-op writes).
@@ -210,7 +218,6 @@ pub(crate) fn run() {
         let mut deadline = POLL_CAP;
         for timer in [
             CLOCK_TICK.saturating_sub(now.duration_since(last_clock)),
-            ABOVE_TICK.saturating_sub(now.duration_since(last_above)),
             COLLAPSE_AFTER.saturating_sub(now.duration_since(last_activity)),
             TUCK_AFTER.saturating_sub(now.duration_since(last_activity)),
         ] {
@@ -391,7 +398,12 @@ pub(crate) fn run() {
                     }
                     dirty = true;
                 }
-                HostEvent::StackingChanged | HostEvent::FocusChanged(_) => {}
+                HostEvent::StackingChanged => {
+                    if !dragging && keep_above.on_event(Instant::now()) {
+                        let _ = win.set_keep_above(true);
+                    }
+                }
+                HostEvent::FocusChanged(_) => {}
                 HostEvent::Destroyed => running = false,
             }
         }
@@ -704,9 +716,15 @@ pub(crate) fn run() {
             dirty = true;
         }
 
-        // Keep-above heartbeat (skipped while dragging).
-        if !dragging && now.duration_since(last_above) >= ABOVE_TICK {
-            last_above = now;
+        // C4: trailing debounced raise + optional env poll fallback.
+        if !dragging && keep_above.poll_due(now) {
+            let _ = win.set_keep_above(true);
+        }
+        if let Some(poll) = keep_above_poll
+            && !dragging
+            && now.duration_since(last_above_poll) >= poll
+        {
+            last_above_poll = now;
             let _ = win.set_keep_above(true);
         }
 

@@ -489,6 +489,13 @@ impl LazyStrip {
                     self.duration_ms,
                     self.looping,
                 )
+                .map_err(|e| {
+                    eprintln!(
+                        "lekuvo-mascot: lazy full decode failed for {}: {e}",
+                        self.mood_name
+                    );
+                    e
+                })
                 .ok()?;
                 let delta = skin.hue_delta();
                 if delta != 0.0 {
@@ -536,9 +543,6 @@ impl Skin {
         }
     }
 
-    /// Hue rotation applied to blue body pixels (degrees). The classic
-    /// body hues cluster around 229°; the targets are each skin's
-    /// `main` color hue (meadow 158°, sunset 0°, dusk 251°).
     /// Stable index for per-skin lazy cells.
     fn index(self) -> usize {
         match self {
@@ -549,6 +553,9 @@ impl Skin {
         }
     }
 
+    /// Hue rotation applied to blue body pixels (degrees). The classic
+    /// body hues cluster around 229°; the targets are each skin's
+    /// `main` color hue (meadow 158°, sunset 0°, dusk 251°).
     fn hue_delta(self) -> f32 {
         match self {
             Skin::Classic => 0.0,

@@ -1,3 +1,4 @@
+
 //! lekuvo-mascot — the Lekuvo chameleon: mood state machine and baked
 //! sprite player.
 //!
@@ -15,6 +16,8 @@
 //! minification so the 3x source stays crisp at slot size. Each strip
 //! carries its authored cycle duration so native playback preserves
 //! the original pacing.
+
+pub mod motion;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -831,6 +834,30 @@ impl SpriteStore {
     }
 }
 
+
+/// sRGB byte -> linear-light (IEC 61966-2-1), LUT. Mascot blit
+/// blends in linear light (Gemini phase-1 review fix 1): averaging
+/// or over-blending sRGB-encoded bytes darkens edges.
+fn srgb_to_linear(byte: u8) -> f64 {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[f64; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0f64; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            let c = i as f64 / 255.0;
+            *v = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        }
+        t
+    })[byte as usize]
+}
+
+/// Linear-light value -> sRGB byte.
+fn linear_to_srgb(lin: f64) -> u8 {
+    let c = lin.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 /// Composites one RGBA sprite onto an RGBA destination buffer
 /// (source-over), scaling to `rect`.
 ///
@@ -840,6 +867,8 @@ impl SpriteStore {
 /// they are always minified into the notch's ~44-92px slots; an area
 /// average keeps that downscale crisp (nearest-neighbor would drop
 /// ~85% of the source samples at 288->44 and alias the outlines).
+/// Accumulation and over-blending are in linear light; input and
+/// output are straight-alpha sRGB (host premultiplies at present).
 pub fn composite(
     dst: &mut [u8],
     dst_width: u32,
@@ -893,9 +922,9 @@ pub fn composite(
                     let w = wx * wy;
                     let a = sr[3] as f64;
                     acc_a += a * w;
-                    acc_r += sr[0] as f64 * a * w;
-                    acc_g += sr[1] as f64 * a * w;
-                    acc_b += sr[2] as f64 * a * w;
+                    acc_r += srgb_to_linear(sr[0]) * a * w;
+                    acc_g += srgb_to_linear(sr[1]) * a * w;
+                    acc_b += srgb_to_linear(sr[2]) * a * w;
                     acc_w += w;
                 }
             }
@@ -911,21 +940,23 @@ pub fn composite(
                 continue;
             };
             if sa == 255 {
-                dr[0] = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
-                dr[1] = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
-                dr[2] = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
+                // acc_*/acc_a is the alpha-weighted linear average.
+                dr[0] = linear_to_srgb(acc_r / acc_a);
+                dr[1] = linear_to_srgb(acc_g / acc_a);
+                dr[2] = linear_to_srgb(acc_b / acc_a);
                 dr[3] = 255;
                 continue;
             }
-            let inv = 255 - sa;
-            let da = dr[3] as u32;
-            let out_a = sa + da * inv / 255;
+            // Linear-light premultiplied over, out straight sRGB.
+            let sa_f = acc_a / (255.0 * acc_w);
+            let da_f = dr[3] as f64 / 255.0;
+            let out_a = sa_f + da_f * (1.0 - sa_f);
             for (c, acc) in dr.iter_mut().take(3).zip([acc_r, acc_g, acc_b]) {
-                let sc = (acc / acc_a).round().clamp(0.0, 255.0) as u32 * sa;
-                let dc = *c as u32 * da * inv / 255;
-                *c = (sc + dc).checked_div(out_a).unwrap_or(0).min(255) as u8;
+                let src_lin = acc / (255.0 * acc_w);
+                let dst_lin = srgb_to_linear(*c) * da_f;
+                *c = linear_to_srgb((src_lin + dst_lin * (1.0 - sa_f)) / out_a);
             }
-            dr[3] = out_a.min(255) as u8;
+            dr[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -1195,9 +1226,10 @@ mod tests {
         let mut dst = [255u8, 0, 0, 255].repeat(4);
         let sprite = vec![0u8, 0, 255, 128];
         composite(&mut dst, 2, (0, 0, 2, 2), &sprite, 1, 1);
-        // All pixels: blend of red over blue at 50% -> (128,0,127,255)-ish.
-        assert_eq!(dst[3], 255);
-        assert!((dst[0] as i32 - 128).abs() <= 1);
+        // Gamma-correct: 50% blue over red in linear light is
+        // (187,0,188,255) — linear ~0.5 encodes to sRGB ~188, not
+        // the sRGB-space 128 (alpha 128/255 is slightly over half).
+        assert_eq!(&dst[0..4], &[187, 0, 188, 255]);
         let opaque = vec![0u8, 0, 255, 255];
         composite(&mut dst, 2, (0, 0, 2, 2), &opaque, 1, 1);
         assert_eq!(&dst[0..4], &[0, 0, 255, 255]);
@@ -1215,11 +1247,9 @@ mod tests {
         ]
         .concat();
         composite(&mut dst, 1, (0, 0, 1, 1), &sprite, 2, 2);
-        // Average: r = (255+0+0+255)/4 = 127.5, g = 127.5, b = 63.75.
-        assert_eq!(dst[3], 255);
-        assert!((dst[0] as i32 - 128).abs() <= 1);
-        assert!((dst[1] as i32 - 128).abs() <= 1);
-        assert!((dst[2] as i32 - 64).abs() <= 1);
+        // Linear-light average: r/g linear 0.5 -> sRGB 188,
+        // b linear 0.25 -> sRGB 137 (not sRGB-space 128/128/64).
+        assert_eq!(dst, [188, 188, 137, 255]);
 
         // Premultiplied box filter: a 3x1 sprite that is opaque only in
         // its middle pixel covers one third of the destination pixel,

@@ -404,6 +404,9 @@ pub(crate) fn run() {
                     }
                 }
                 HostEvent::FocusChanged(_) => {}
+                // Key contract (Gemini fix 4): no consumer until
+                // egui Todo/search panels port in phase 2.
+                HostEvent::KeyPress { .. } | HostEvent::KeyRelease { .. } => {}
                 HostEvent::Destroyed => running = false,
             }
         }

@@ -58,6 +58,15 @@ pub struct Geometry {
     pub height: u16,
 }
 
+/// Keyboard modifiers at key-event time (Gemini fix 4 contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub super_key: bool,
+}
+
 /// Events the host surfaces to the app. Coordinates are window-relative
 /// physical pixels, matching `VelquView`'s pointer input space.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +128,25 @@ pub enum HostEvent {
     StackingChanged,
     /// Keyboard focus entered/left the overlay.
     FocusChanged(bool),
+    /// Key pressed. `keysym` is the backend keysym (X11 keysym on
+    /// X11; 0 when unmapped). `text` is the UTF-8 text the key
+    /// produces for simple printable keysyms, `None` for special
+    /// keys (Return 0xff0d, BackSpace 0xff08, Escape 0xff1b,
+    /// arrows 0xff51..0xff54, ...). Honest scope: no IME/dead-key
+    /// composition yet — that is a phase-2 XIM decision, consumers
+    /// must not assume `text` covers composed input.
+    KeyPress {
+        keycode: u8,
+        keysym: u32,
+        text: Option<String>,
+        modifiers: Modifiers,
+    },
+    /// Key released.
+    KeyRelease {
+        keycode: u8,
+        keysym: u32,
+        modifiers: Modifiers,
+    },
     /// The window was destroyed.
     Destroyed,
 }
@@ -174,6 +202,18 @@ pub trait OverlayHost {
     fn poll_events(&mut self, timeout_ms: i32) -> Result<Vec<HostEvent>, HostError>;
     /// Pollable fd for the backend connection, when one exists.
     fn wake_fd(&self) -> Option<RawFd>;
+    /// Requests/releases keyboard focus for text input (Todo/search
+    /// panels). Contract: `true` requests focus for the overlay;
+    /// `false` MUST actually release it if the overlay holds it
+    /// (X11: hand off to PointerRoot, verified via GetInputFocus so
+    /// a release never steals focus from another window) — a
+    /// silent no-op release is a contract violation (Dot PR#3).
+    /// Default backend: unsupported, no-op Ok — callers must check
+    /// `FocusChanged`/key events, not assume focus. Grabbing focus
+    /// from the user's app is a product decision for phase 2.
+    fn set_keyboard_focus(&mut self, _focus: bool) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 
 

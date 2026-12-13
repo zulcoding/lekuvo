@@ -13,6 +13,7 @@ pub struct HeadlessHost {
     workarea: Geometry,
     input_region: Vec<Rect>,
     keep_above: bool,
+    keyboard_focus: bool,
     presented: u64,
     last_frame_len: usize,
     events: VecDeque<HostEvent>,
@@ -25,6 +26,7 @@ impl HeadlessHost {
             workarea: Geometry { x: 0, y: 0, width: 1920, height: 1080 },
             input_region: Vec::new(),
             keep_above: false,
+            keyboard_focus: false,
             presented: 0,
             last_frame_len: 0,
             events: VecDeque::new(),
@@ -39,6 +41,7 @@ impl HeadlessHost {
     pub fn bounds(&self) -> Rect { self.bounds }
     pub fn input_region(&self) -> &[Rect] { &self.input_region }
     pub fn keep_above(&self) -> bool { self.keep_above }
+    pub fn keyboard_focus(&self) -> bool { self.keyboard_focus }
     pub fn presented(&self) -> u64 { self.presented }
     pub fn last_frame_len(&self) -> usize { self.last_frame_len }
 }
@@ -74,6 +77,11 @@ impl OverlayHost for HeadlessHost {
         Ok(self.events.drain(..).collect())
     }
     fn wake_fd(&self) -> Option<RawFd> { None }
+    fn set_keyboard_focus(&mut self, focus: bool) -> Result<(), HostError> {
+        self.keyboard_focus = focus;
+        self.events.push_back(HostEvent::FocusChanged(focus));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -89,5 +97,22 @@ mod tests {
         let events = host.poll_events(0).unwrap();
         assert!(matches!(events[0], HostEvent::Configure(_)));
         assert!(host.present_rgba(&[0u8; 4], None).is_err());
+        // Key contract: focus request + injected key round-trip.
+        host.set_keyboard_focus(true).unwrap();
+        assert!(host.keyboard_focus());
+        host.inject(HostEvent::KeyPress {
+            keycode: 38,
+            keysym: 0x61,
+            text: Some("a".to_owned()),
+            modifiers: crate::Modifiers::default(),
+        });
+        let events = host.poll_events(0).unwrap();
+        assert!(matches!(events[0], HostEvent::FocusChanged(true)));
+        assert!(matches!(&events[1], HostEvent::KeyPress { text: Some(t), .. } if t == "a"));
+        // Release contract: focus actually drops + event emitted.
+        host.set_keyboard_focus(false).unwrap();
+        assert!(!host.keyboard_focus());
+        let events = host.poll_events(0).unwrap();
+        assert!(matches!(events[0], HostEvent::FocusChanged(false)));
     }
 }

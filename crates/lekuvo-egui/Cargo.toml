@@ -1,0 +1,13 @@
+[package]
+name = "lekuvo-egui"
+description = "Lekuvo egui shell (phase 1 spike): epaint tessellation + software raster into RGBA for OverlayHost::present_rgba"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+egui = { workspace = true }
+lekuvo-mascot = { workspace = true }
+libc = { workspace = true }

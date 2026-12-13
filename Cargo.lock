@@ -1333,7 +1333,7 @@ dependencies = [
 [[package]]
 name = "velqu-reactive"
 version = "0.1.0"
-source = "git+https://github.com/ther12k/velqu-view.git?branch=host-write-api#5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a"
+source = "git+https://github.com/ther12k/velqu-view.git?rev=5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a#5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a"
 dependencies = [
  "rquickjs",
 ]
@@ -1341,7 +1341,7 @@ dependencies = [
 [[package]]
 name = "velqu-tailwind"
 version = "0.1.0"
-source = "git+https://github.com/ther12k/velqu-view.git?branch=host-write-api#5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a"
+source = "git+https://github.com/ther12k/velqu-view.git?rev=5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a#5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a"
 dependencies = [
  "cssparser",
 ]
@@ -1349,7 +1349,7 @@ dependencies = [
 [[package]]
 name = "velqu-view"
 version = "0.1.0"
-source = "git+https://github.com/ther12k/velqu-view.git?branch=host-write-api#5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a"
+source = "git+https://github.com/ther12k/velqu-view.git?rev=5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a#5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a"
 dependencies = [
  "cssparser",
  "fontdue",

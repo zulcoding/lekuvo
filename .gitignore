@@ -1,3 +1,6 @@
 /target
 *.png.tmp
 Cargo.lock.bak
+
+# Mascot bake intermediates (sliced into per-frame PNGs by tools/mascot-bake)
+assets/mascot/atlas-*.png

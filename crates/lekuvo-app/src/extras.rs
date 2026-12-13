@@ -6,7 +6,9 @@
 //! on every supported system) so the app keeps zero new dependencies.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender};
+
+use crate::ipc::{cmd_channel, event_channel};
 use std::sync::{Arc, Mutex};
 
 /// One synced-lyrics line: display time + text.
@@ -29,9 +31,9 @@ pub struct Lyrics {
 /// Spawns the art fetch loop. `requests` carries `(track key, url)`; a
 /// `url` of `""` clears the slot. Results carry the same key so stale
 /// responses for an older track are dropped by the caller.
-pub fn spawn_art() -> (Sender<ArtRequest>, Receiver<ArtResult>) {
-    let (tx, rx) = channel::<ArtRequest>();
-    let (out_tx, out_rx) = channel::<ArtResult>();
+pub fn spawn_art() -> (SyncSender<ArtRequest>, Receiver<ArtResult>) {
+    let (tx, rx) = cmd_channel::<ArtRequest>();
+    let (out_tx, out_rx) = event_channel::<ArtResult>();
     std::thread::Builder::new()
         .name("lekuvo-art".into())
         .spawn(move || {
@@ -39,7 +41,7 @@ pub fn spawn_art() -> (Sender<ArtRequest>, Receiver<ArtResult>) {
             for (key, url) in rx {
                 let previous = last_url.get(&key);
                 if url.is_empty() {
-                    let _ = out_tx.send((key.clone(), Vec::new()));
+                    out_tx.try_send((key.clone(), Vec::new()));
                     last_url.remove(&key);
                     continue;
                 }
@@ -49,11 +51,11 @@ pub fn spawn_art() -> (Sender<ArtRequest>, Receiver<ArtResult>) {
                 match fetch_bytes(&url) {
                     Some(bytes) if !bytes.is_empty() => {
                         last_url.insert(key.clone(), url.clone());
-                        let _ = out_tx.send((key, bytes));
+                        out_tx.try_send((key, bytes));
                     }
                     _ => {
                         last_url.insert(key.clone(), url.clone());
-                        let _ = out_tx.send((key, Vec::new()));
+                        out_tx.try_send((key, Vec::new()));
                     }
                 }
             }
@@ -63,9 +65,9 @@ pub fn spawn_art() -> (Sender<ArtRequest>, Receiver<ArtResult>) {
 }
 
 /// Spawns the lyrics fetch loop keyed by track.
-pub fn spawn_lyrics() -> (Sender<LyricsRequest>, Receiver<(String, Lyrics)>) {
-    let (tx, rx) = channel::<LyricsRequest>();
-    let (out_tx, out_rx) = channel::<(String, Lyrics)>();
+pub fn spawn_lyrics() -> (SyncSender<LyricsRequest>, Receiver<(String, Lyrics)>) {
+    let (tx, rx) = cmd_channel::<LyricsRequest>();
+    let (out_tx, out_rx) = event_channel::<(String, Lyrics)>();
     let cache: Arc<Mutex<HashMap<String, Lyrics>>> = Arc::new(Mutex::new(HashMap::new()));
     std::thread::Builder::new()
         .name("lekuvo-lyrics".into())
@@ -74,14 +76,14 @@ pub fn spawn_lyrics() -> (Sender<LyricsRequest>, Receiver<(String, Lyrics)>) {
                 if let Ok(cached) = cache.lock()
                     && let Some(lyrics) = cached.get(&key)
                 {
-                    let _ = out_tx.send((key, lyrics.clone()));
+                    out_tx.try_send((key, lyrics.clone()));
                     continue;
                 }
                 let lyrics = fetch_lyrics(&title, &artist);
                 if let Ok(mut cache) = cache.lock() {
                     cache.insert(key.clone(), lyrics.clone());
                 }
-                let _ = out_tx.send((key, lyrics));
+                out_tx.try_send((key, lyrics));
             }
         })
         .expect("spawn lyrics thread");

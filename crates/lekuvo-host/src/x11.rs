@@ -538,7 +538,7 @@ impl NotchWindow {
                 eprintln!("lekuvo-host: raw event {event:?}");
             }
             let destroyed = matches!(&event, Event::DestroyNotify(e) if e.window == self.wid);
-            drained.extend(translate(&self.conn, event, self.wid));
+            drained.extend(translate(event, self.wid, &|kc, shift| lookup_keysym(&self.conn, kc, shift)));
             if destroyed {
                 return Ok(drained);
             }
@@ -558,7 +558,7 @@ impl NotchWindow {
             if ready > 0 {
                 while let Some(event) = self.conn.poll_for_event()? {
                     let destroyed = matches!(&event, Event::DestroyNotify(e) if e.window == self.wid);
-                    drained.extend(translate(&self.conn, event, self.wid));
+                    drained.extend(translate(event, self.wid, &|kc, shift| lookup_keysym(&self.conn, kc, shift)));
                     if destroyed {
                         break;
                     }
@@ -612,7 +612,7 @@ fn lookup_keysym(conn: &RustConnection, keycode: u8, shift: bool) -> u32 {
     reply.keysyms.get(idx).copied().unwrap_or(0)
 }
 
-fn translate(conn: &RustConnection, event: Event, own_wid: u32) -> Vec<HostEvent> {
+fn translate(event: Event, own_wid: u32, keysym_of: &dyn Fn(u8, bool) -> u32) -> Vec<HostEvent> {
     match event {
         Event::MotionNotify(e) => vec![HostEvent::Motion {
             x: e.event_x as f32,
@@ -673,7 +673,7 @@ fn translate(conn: &RustConnection, event: Event, own_wid: u32) -> Vec<HostEvent
         Event::PropertyNotify(_) => vec![HostEvent::StackingChanged],
         Event::KeyPress(e) => {
             let mods = modifiers(e.state.bits());
-            let keysym = lookup_keysym(conn, e.detail, mods.shift);
+            let keysym = keysym_of(e.detail, mods.shift);
             vec![HostEvent::KeyPress {
                 keycode: e.detail,
                 keysym,
@@ -685,7 +685,7 @@ fn translate(conn: &RustConnection, event: Event, own_wid: u32) -> Vec<HostEvent
             let mods = modifiers(e.state.bits());
             vec![HostEvent::KeyRelease {
                 keycode: e.detail,
-                keysym: lookup_keysym(conn, e.detail, mods.shift),
+                keysym: keysym_of(e.detail, mods.shift),
                 modifiers: mods,
             }]
         }
@@ -733,12 +733,12 @@ mod tests {
     #[test]
     fn foreign_destroy_is_not_overlay_destroyed() {
         // Closing an unrelated window must not exit Lekuvo (Dot PR#2 P1).
-        assert_eq!(translate(destroy(999), 42), vec![HostEvent::StackingChanged]);
+        assert_eq!(translate(destroy(999), 42, &|_, _| 0), vec![HostEvent::StackingChanged]);
     }
 
     #[test]
     fn own_destroy_is_destroyed() {
-        assert_eq!(translate(destroy(42), 42), vec![HostEvent::Destroyed]);
+        assert_eq!(translate(destroy(42), 42, &|_, _| 0), vec![HostEvent::Destroyed]);
     }
 
     #[test]

@@ -17,8 +17,11 @@ publish = false
 
 [workspace.dependencies]
 # UI renderer — the user's native Tailwind renderer, on the host-write-api
-# branch until that API merges to main.
-velqu-view = { git = "https://github.com/ther12k/velqu-view.git", branch = "host-write-api" }
+# branch until that API merges to main. Pinned by exact rev (the commit
+# Cargo.lock already resolved from that branch) so builds are
+# deterministic and a branch move cannot silently change the renderer.
+# Bump deliberately: update rev, run cargo update -p velqu-view, re-test.
+velqu-view = { git = "https://github.com/ther12k/velqu-view.git", rev = "5d0731144a6ed1186018ee5c1be2ae5d9f6ffa9a" }
 
 # X11 overlay window management.
 x11rb = { version = "0.13", features = ["shape", "randr", "shm"] }
